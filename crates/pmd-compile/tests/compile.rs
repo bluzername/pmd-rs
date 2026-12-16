@@ -193,6 +193,31 @@ fn the_front_matter_is_the_meta_section() {
 }
 
 #[test]
+fn a_dashes_block_is_the_front_matter_only_at_the_top() {
+    // A `---` block in the middle of the file is not the front matter: its
+    // text is kept, with a note, instead of being silently dropped.
+    let markdown = "# Title\n\nIntro.\n\n---\nNote: finished\nStatus: draft\n---\n\nMore text.";
+    let file = compiled(markdown).text;
+    assert_eq!(section(&file, "meta"), "title: Title");
+    assert_eq!(
+        section(&file, "body"),
+        "# Title\n\nIntro.\n\nNote: finished\nStatus: draft\n\nMore text."
+    );
+    assert_eq!(
+        notes(markdown),
+        [
+            "5: a `---` block is the front matter only at the top of the file: this one is kept as text"
+        ]
+    );
+
+    // At the top, it is still read as the front matter as before.
+    let markdown = "---\ntitle: Real\n---\n\n---\nNote: finished\n---\n";
+    let file = compiled(markdown).text;
+    assert_eq!(section(&file, "meta"), "title: Real");
+    assert_eq!(section(&file, "body"), "Note: finished");
+}
+
+#[test]
 fn the_title_is_the_first_heading_if_the_front_matter_has_none() {
     let file = compiled("Intro.\n\n# The *first* heading\n\n# The second").text;
     assert_eq!(section(&file, "meta"), "title: The first heading");

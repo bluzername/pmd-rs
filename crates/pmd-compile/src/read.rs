@@ -282,8 +282,29 @@ impl<'a> Reader<'a> {
             }
             Tag::MetadataBlock(_) => {
                 let text = self.raw();
-                self.front.get_or_insert((line, text));
-                return None;
+                if line == 1 {
+                    self.front.get_or_insert((line, text));
+                    return None;
+                }
+                // A `---`/`+++` block is the front matter only at the top of
+                // the file (see `Markdown::front`). One found anywhere else
+                // is kept as plain text, the same way HTML with no PMD
+                // syntax is, so its lines are not silently lost.
+                let mut content = Vec::new();
+                for text in text.lines().filter(|text| !text.trim().is_empty()) {
+                    if !content.is_empty() {
+                        content.push(Inline::SoftBreak);
+                    }
+                    content.push(Inline::Text(text.to_string()));
+                }
+                if content.is_empty() {
+                    return None;
+                }
+                self.note(
+                    line,
+                    "a `---` block is the front matter only at the top of the file: this one is kept as text",
+                );
+                BlockKind::Paragraph(content)
             }
             // Not asked for, so not given. If it is, its content is kept.
             _ => {
