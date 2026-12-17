@@ -194,27 +194,50 @@ fn the_front_matter_is_the_meta_section() {
 
 #[test]
 fn a_dashes_block_is_the_front_matter_only_at_the_top() {
-    // A `---` block in the middle of the file is not the front matter: its
-    // text is kept, with a note, instead of being silently dropped.
-    let markdown = "# Title\n\nIntro.\n\n---\nNote: finished\nStatus: draft\n---\n\nMore text.";
+    // A `---` line in the middle of the file is not the front matter: read
+    // as CommonMark itself reads it (here, a thematic break), not dropped
+    // and not specially escaped.
+    let markdown = "# Title\n\nIntro.\n\n---\n\nNote: finished\nStatus: draft\n\n---\n\nMore text.";
     let file = compiled(markdown).text;
     assert_eq!(section(&file, "meta"), "title: Title");
     assert_eq!(
         section(&file, "body"),
-        "# Title\n\nIntro.\n\nNote: finished\nStatus: draft\n\nMore text."
+        "# Title\n\nIntro.\n\n---\n\nNote: finished\nStatus: draft\n\n---\n\nMore text."
     );
-    assert_eq!(
-        notes(markdown),
-        [
-            "5: a `---` block is the front matter only at the top of the file: this one is kept as text"
-        ]
-    );
+    assert_eq!(notes(markdown), [] as [&str; 0]);
 
-    // At the top, it is still read as the front matter as before.
-    let markdown = "---\ntitle: Real\n---\n\n---\nNote: finished\n---\n";
+    // At the top, it is still read as the front matter as before, and a
+    // `---` later in the body is still its own thing, not swallowed into
+    // the front matter the way pulldown-cmark's own metadata-block scan
+    // would (it looks for the next bare `---` anywhere in the file, with
+    // no idea that one might be meant to sit inside, or around, a fence).
+    let markdown = "---\ntitle: Real\n---\n\n---\nNote: finished\n\n---\n\nAfter.\n";
     let file = compiled(markdown).text;
     assert_eq!(section(&file, "meta"), "title: Real");
-    assert_eq!(section(&file, "body"), "Note: finished");
+    assert_eq!(
+        section(&file, "body"),
+        "---\n\nNote: finished\n\n---\n\nAfter."
+    );
+}
+
+#[test]
+fn a_dashes_block_does_not_eat_a_fence_around_it() {
+    // The exact bug class reported on #6: pulldown-cmark's own scan for a
+    // YAML-style metadata block runs over the raw lines with no idea of
+    // fenced code, so a `---` meant to sit right before a fence can have
+    // its own fence's dashes line read as the metadata block's close,
+    // consuming the opening fence delimiter and leaving the real fence
+    // unmatched for everything after it. The front matter is now split off
+    // by hand before CommonMark ever runs, and nowhere else does PMD ask
+    // pulldown-cmark for a metadata block, so this can no longer happen.
+    let markdown = "# Title\n\nPara.\n\n---\n```\n---\nfenced content\n```\n\nAfter.\n";
+    let file = compiled(markdown).text;
+    assert_eq!(section(&file, "meta"), "title: Title");
+    assert_eq!(
+        section(&file, "body"),
+        "# Title\n\nPara.\n\n---\n\n```\n---\nfenced content\n```\n\nAfter."
+    );
+    assert_eq!(notes(markdown), [] as [&str; 0]);
 }
 
 #[test]

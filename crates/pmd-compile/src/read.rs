@@ -35,28 +35,57 @@ pub(crate) struct Markdown {
 /// strikethrough, task lists and math. So is raw HTML, apart from a
 /// comment, which is left out, and `<br>`, which is a hard break.
 pub(crate) fn read(source: &str) -> Markdown {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | Options::ENABLE_GFM;
+    let (front, lines_before, body) = split_front(source);
+    let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_GFM;
     let mut starts = vec![0];
-    starts.extend(source.match_indices('\n').map(|(at, _)| at + 1));
+    starts.extend(body.match_indices('\n').map(|(at, _)| at + 1));
     let mut reader = Reader {
-        source,
-        events: Parser::new_ext(source, options)
-            .into_offset_iter()
-            .collect(),
+        source: body,
+        events: Parser::new_ext(body, options).into_offset_iter().collect(),
         at: 0,
         starts,
-        front: None,
+        line_offset: lines_before,
         notes: Vec::new(),
     };
     let blocks = reader.blocks();
     Markdown {
-        front: reader.front,
+        front,
         blocks,
         notes: reader.notes,
     }
+}
+
+/// Splits off the front matter: the block between the two `---` lines at
+/// the very top of the file. Done here, as plain text, before CommonMark
+/// parsing ever sees the file - not with pulldown-cmark's own metadata-block
+/// extension, whose scan for a `---` block does not know about fenced code
+/// blocks, and can take a `---` meant to be inside, or around, a fence as
+/// the block's own open or close, corrupting every fence after it.
+///
+/// Returns the front matter with its line (always 1) if the file opens
+/// with a line that is only `---`, the number of lines that line, the
+/// front matter and the closing `---` took, and the rest of the file. With
+/// no closing `---`, the rest of the file is the front matter.
+fn split_front(source: &str) -> (Option<(usize, String)>, usize, &str) {
+    let mut lines = source.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return (None, 0, source);
+    };
+    if first.trim_end_matches(['\r', '\n']) != "---" {
+        return (None, 0, source);
+    }
+    let front_start = first.len();
+    let mut offset = front_start;
+    let mut count = 1;
+    for line in lines {
+        count += 1;
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            let front = source[front_start..offset].to_string();
+            return (Some((1, front)), count, &source[offset + line.len()..]);
+        }
+        offset += line.len();
+    }
+    (Some((1, source[front_start..].to_string())), count, "")
 }
 
 struct Reader<'a> {
@@ -66,7 +95,8 @@ struct Reader<'a> {
     at: usize,
     /// Where each line of the source starts.
     starts: Vec<usize>,
-    front: Option<(usize, String)>,
+    /// Lines of the file before the source, for a line past the front matter.
+    line_offset: usize,
     notes: Vec<Note>,
 }
 
@@ -78,7 +108,7 @@ impl<'a> Reader<'a> {
     /// The line of the next event.
     fn line(&self) -> usize {
         let offset = self.events.get(self.at).map_or(0, |(_, range)| range.start);
-        self.starts.partition_point(|&start| start <= offset)
+        self.starts.partition_point(|&start| start <= offset) + self.line_offset
     }
 
     fn note(&mut self, line: usize, text: impl Into<String>) {
@@ -279,32 +309,6 @@ impl<'a> Reader<'a> {
                     },
                     children,
                 }
-            }
-            Tag::MetadataBlock(_) => {
-                let text = self.raw();
-                if line == 1 {
-                    self.front.get_or_insert((line, text));
-                    return None;
-                }
-                // A `---`/`+++` block is the front matter only at the top of
-                // the file (see `Markdown::front`). One found anywhere else
-                // is kept as plain text, the same way HTML with no PMD
-                // syntax is, so its lines are not silently lost.
-                let mut content = Vec::new();
-                for text in text.lines().filter(|text| !text.trim().is_empty()) {
-                    if !content.is_empty() {
-                        content.push(Inline::SoftBreak);
-                    }
-                    content.push(Inline::Text(text.to_string()));
-                }
-                if content.is_empty() {
-                    return None;
-                }
-                self.note(
-                    line,
-                    "a `---` block is the front matter only at the top of the file: this one is kept as text",
-                );
-                BlockKind::Paragraph(content)
             }
             // Not asked for, so not given. If it is, its content is kept.
             _ => {
