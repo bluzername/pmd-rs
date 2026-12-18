@@ -241,6 +241,31 @@ fn a_dashes_block_does_not_eat_a_fence_around_it() {
 }
 
 #[test]
+fn a_dashes_block_at_the_top_needs_a_non_blank_line_and_a_close_to_be_front_matter() {
+    // A `---` at the top of the file followed by a blank line is a
+    // thematic break, not the start of front matter: front matter needs a
+    // non-blank line right after the opening `---`, or the file's first
+    // heading would be read as part of it and lost.
+    let markdown = "---\n\n# Title\n\nText.\n\n---\n\nEnd.\n";
+    let file = compiled(markdown).text;
+    assert_eq!(section(&file, "meta"), "title: Title");
+    assert_eq!(
+        section(&file, "body"),
+        "---\n\n# Title\n\nText.\n\n---\n\nEnd."
+    );
+    assert_eq!(notes(markdown), [] as [&str; 0]);
+
+    // A `---` at the top of the file with no closing `---` anywhere in it
+    // is also a thematic break, not front matter with no end swallowing
+    // the rest of the file.
+    let markdown = "---\n\n# Title\n\nImportant text.\n";
+    let file = compiled(markdown).text;
+    assert_eq!(section(&file, "meta"), "title: Title");
+    assert_eq!(section(&file, "body"), "---\n\n# Title\n\nImportant text.");
+    assert_eq!(notes(markdown), [] as [&str; 0]);
+}
+
+#[test]
 fn the_title_is_the_first_heading_if_the_front_matter_has_none() {
     let file = compiled("Intro.\n\n# The *first* heading\n\n# The second").text;
     assert_eq!(section(&file, "meta"), "title: The first heading");

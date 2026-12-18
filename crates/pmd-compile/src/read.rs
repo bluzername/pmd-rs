@@ -63,9 +63,11 @@ pub(crate) fn read(source: &str) -> Markdown {
 /// the block's own open or close, corrupting every fence after it.
 ///
 /// Returns the front matter with its line (always 1) if the file opens
-/// with a line that is only `---`, the number of lines that line, the
-/// front matter and the closing `---` took, and the rest of the file. With
-/// no closing `---`, the rest of the file is the front matter.
+/// with a line that is only `---`, is followed by a non-blank line, and
+/// has a closing `---`; otherwise the leading `---` is a thematic break,
+/// not front matter, and the whole source is returned unchanged. Also
+/// returns the number of lines the front matter and its closing `---`
+/// took, and the rest of the file.
 fn split_front(source: &str) -> (Option<(usize, String)>, usize, &str) {
     let mut lines = source.split_inclusive('\n');
     let Some(first) = lines.next() else {
@@ -79,13 +81,19 @@ fn split_front(source: &str) -> (Option<(usize, String)>, usize, &str) {
     let mut count = 1;
     for line in lines {
         count += 1;
-        if line.trim_end_matches(['\r', '\n']) == "---" {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        // A `---` followed by a blank line is a thematic break, not front matter.
+        if count == 2 && bare.trim().is_empty() {
+            return (None, 0, source);
+        }
+        if bare == "---" {
             let front = source[front_start..offset].to_string();
             return (Some((1, front)), count, &source[offset + line.len()..]);
         }
         offset += line.len();
     }
-    (Some((1, source[front_start..].to_string())), count, "")
+    // With no closing `---`, there is no front matter: the `---` is a thematic break.
+    (None, 0, source)
 }
 
 struct Reader<'a> {
