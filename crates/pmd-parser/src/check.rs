@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Attrs, Block, BlockKind, Document, Inline};
+use crate::ast::{Attrs, Block, BlockKind, Definition, Document, Inline};
 use crate::error::Error;
 use crate::recorded::{Record, Recorded};
 use crate::table::{Fix, Table};
@@ -37,6 +37,7 @@ fn examine(doc: &Document<'_>) -> (Vec<Error>, Vec<Fix>) {
     };
     checker.meta();
     checker.blocks(&doc.body);
+    checker.definitions(&doc.definitions);
     checker.form();
     checker.comments();
     checker.layout();
@@ -110,7 +111,7 @@ fn collect_ids<'d>(blocks: &'d [Block], ids: &mut HashSet<&'d str>, errors: &mut
                     }
                 }
             }
-            BlockKind::Code { .. } | BlockKind::Rule => {}
+            BlockKind::Code { .. } | BlockKind::Rule | BlockKind::Html(_) => {}
         }
     }
 }
@@ -237,13 +238,34 @@ impl<'d> Checker<'d, '_> {
                     self.blocks(children)
                 }
                 BlockKind::List { items, .. } => items.iter().for_each(|item| self.blocks(item)),
-                BlockKind::Table { head, rows, .. } => {
+                BlockKind::Table { align, head, rows } => {
                     for row in head.iter().chain(rows) {
+                        // Section 4: a row has a cell for each column.
+                        if let Some(written) = row.written {
+                            let columns = align.len();
+                            let s = |count: usize| if count == 1 { "" } else { "s" };
+                            let mut message = format!(
+                                "row has {written} cell{} but the table has {columns} column{}",
+                                s(written),
+                                s(columns)
+                            );
+                            if written > columns {
+                                message.push_str(": a pipe that is text is written `\\|`");
+                            }
+                            self.errors.push(Error::new(row.line, "bad-table", message));
+                        }
                         self.attrs(&row.attrs, row.line);
                         for cell in &row.cells {
                             self.inlines(&cell.content, row.line);
                         }
                     }
+                }
+                BlockKind::Html(_) => self.html(block.line),
+                // Section 4: a code block has its closing line.
+                BlockKind::Code { open: true, .. } => {
+                    let message = "code block is never closed";
+                    self.errors
+                        .push(Error::new(block.line, "unclosed-fence", message));
                 }
                 BlockKind::Code { .. } | BlockKind::Rule => {}
             }
@@ -271,14 +293,55 @@ impl<'d> Checker<'d, '_> {
                     }
                     self.inlines(content, line);
                 }
-                Inline::Link { target, content } => {
+                Inline::Link {
+                    target, content, ..
+                } => {
                     self.target(target, false, line);
                     self.inlines(content, line);
                 }
                 Inline::Image { target, .. } => self.target(target, true, line),
+                Inline::Html(_) => self.html(line),
                 Inline::Text(_) | Inline::Code(_) | Inline::SoftBreak | Inline::HardBreak => {}
             }
         }
+    }
+
+    /// Section 4: a link or an image names every definition, and no name
+    /// has two. The body and the comments each have their own.
+    fn definitions(&mut self, definitions: &[Definition]) {
+        for definition in definitions {
+            // A name can be long and go over lines: its start is enough.
+            let words: Vec<&str> = definition.name.split_whitespace().collect();
+            let mut name: String = words.join(" ").chars().take(40).collect();
+            if name.len() < words.join(" ").len() {
+                name.push('…');
+            }
+            let (code, message) = match definition.first {
+                Some(line) => (
+                    "duplicate-definition",
+                    format!(
+                        "`[{name}]` is defined on line {line} already, and that is the one that counts"
+                    ),
+                ),
+                None if !definition.used => (
+                    "unused-definition",
+                    format!("no link and no image names the definition of `[{name}]`"),
+                ),
+                None => continue,
+            };
+            self.errors.push(Error::new(definition.line, code, message));
+        }
+    }
+
+    /// Section 4: a document holds no HTML. The lines of one block are
+    /// reported once, however many tags they hold.
+    fn html(&mut self, line: usize) {
+        let of_line = self.errors.iter().rev().take_while(|e| e.line == line);
+        if of_line.into_iter().any(|e| e.code == "raw-html") {
+            return;
+        }
+        let message = "HTML is not part of a document: a backslash before `<` shows it as text";
+        self.errors.push(Error::new(line, "raw-html", message));
     }
 
     /// Section 3.4: `:field`, `:check` and `:choice`.
@@ -397,6 +460,7 @@ impl<'d> Checker<'d, '_> {
         blocks_by_line(&doc.body, &mut by_line);
         let list = doc.comment_list();
         let ids: HashSet<&str> = list.iter().filter_map(|comment| comment.id).collect();
+        self.definitions(&section.definitions);
 
         for block in &section.blocks {
             if !matches!(&block.kind, BlockKind::Directive { name, .. } if name == "comment") {
@@ -692,6 +756,122 @@ mod tests {
                 ("duplicate-id", 10),
                 ("unknown-id", 10),
                 ("relative-link", 12)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_target_given_by_a_definition_is_checked_where_it_is_used() {
+        let body = "[a] and [b][a]\n\n![c][d]\n\n[e]\n\n[a]: other.pmd\n[d]: https://example.com/w.png \"t\"\n[e]: #nowhere\n[f]: unused.pmd";
+        assert_eq!(
+            codes(body, ""),
+            [
+                ("relative-link", 4),
+                ("relative-link", 4),
+                ("external-image", 6),
+                ("unknown-id", 8),
+                // The target of one that nothing names is not looked at.
+                ("unused-definition", 13)
+            ]
+        );
+    }
+
+    #[test]
+    fn html_is_reported_once_for_the_lines_of_a_block() {
+        let body = "a <b>c</b> [d](e.pmd) <i>\n\n<div>\nf\n</div>\n\n\\<b> `<b>` 1<2\n\n- g <!-- h -->\n\n| <br> |\n|--|\n| <br> <br> |";
+        assert_eq!(
+            codes(body, ""),
+            [
+                ("raw-html", 4),
+                ("relative-link", 4),
+                ("raw-html", 6),
+                ("raw-html", 12),
+                ("raw-html", 14),
+                ("raw-html", 16)
+            ]
+        );
+        let comments = "%PMD:comments\n::: comment {by=A}\n<b>\n:::\n";
+        assert_eq!(codes("a", comments), [("raw-html", 7)]);
+    }
+
+    #[test]
+    fn a_definition_is_named_and_is_the_only_one_of_its_name() {
+        // Named by a link, by an image, with other letters, and from a cell.
+        let good = "[a] ![b][B] [c d][]\n\n| [e] |\n|--|\n\n[a]: to:a\n[b]: asset:b\n[C  D]: to:c\n[e]:\n  to:e";
+        let asset = "%PMD:asset b image/png base64\naGk=\n";
+        assert_eq!(codes(good, asset), []);
+        // One that nothing names, and a second one of a name, which is the
+        // error it gets whether or not the first is named.
+        let bad = "[a]\n\n[a]: to:a\n[b]: to:b\n[A]: to:other\n[b]:\n  to:b\n\n> [c]: to:c\n\n[c][nowhere] \\[b]";
+        assert_eq!(
+            codes(bad, ""),
+            [
+                ("unused-definition", 7),
+                ("duplicate-definition", 8),
+                ("duplicate-definition", 9),
+                ("unused-definition", 12)
+            ]
+        );
+        // The comments have their own: one of the body is not named by them.
+        let comments =
+            "%PMD:comments\n::: comment {by=A}\n[a] and [b]\n\n[b]: to:b\n[c]: to:c\n:::\n";
+        assert_eq!(
+            codes("[a]: to:a", comments),
+            [("unused-definition", 4), ("unused-definition", 10)]
+        );
+        let message = |body: &str| {
+            let src = format!("%PMD-0.1\n%PMD:meta\n%PMD:body\n{body}\n%PMD:end\n");
+            check(&parse(&src).unwrap())[0].message.clone()
+        };
+        assert_eq!(
+            message("[old  name]: to:a"),
+            "no link and no image names the definition of `[old name]`"
+        );
+        assert_eq!(
+            message("[a]\n\n[a]: to:a\n[a]: to:b"),
+            "`[a]` is defined on line 6 already, and that is the one that counts"
+        );
+    }
+
+    #[test]
+    fn a_table_row_has_a_cell_for_each_column() {
+        let body = "| a | b |\n|---|---|\n| 1 |\n| 1 | 2 |\n| 1 | 2 | 3 |\n\n> | a |\n> |---|\n> | 1 | 2 |";
+        assert_eq!(
+            codes(body, ""),
+            [("bad-table", 6), ("bad-table", 8), ("bad-table", 12)]
+        );
+        let comments = "%PMD:comments\n::: comment {by=A}\n| a |\n|---|\n| 1 | 2 |\n:::\n";
+        assert_eq!(codes("text", comments), [("bad-table", 9)]);
+        // In a `table` directive too, where the row has the cells that are
+        // read: no other error follows from those it is written with.
+        let table = "::: table\n:: column {type=number}\n| a |\n|---|\n| 1 | x |\n:::";
+        assert_eq!(codes(table, ""), [("bad-table", 8)]);
+        let message = |body: &str| {
+            let src = format!("%PMD-0.1\n%PMD:meta\n%PMD:body\n{body}\n%PMD:end\n");
+            check(&parse(&src).unwrap())[0].message.clone()
+        };
+        assert_eq!(
+            message("| a | b |\n|---|---|\n| 1 |"),
+            "row has 1 cell but the table has 2 columns"
+        );
+        assert_eq!(
+            message("| a |\n|---|\n| b | c |"),
+            "row has 2 cells but the table has 1 column: a pipe that is text is written `\\|`"
+        );
+        // A delimiter row under a row with other cells makes no table, and
+        // the lines are text: nothing is reported.
+        assert_eq!(codes("| a | b |\n|---|\n| 1 |", ""), []);
+    }
+
+    #[test]
+    fn a_code_block_with_no_closing_line_is_reported_where_it_starts() {
+        let body = "```\na\n```\n\n    b\n\n> ~~~ c\n> d\n\n- ```\n\ne\n\n````\nf\n```";
+        assert_eq!(
+            codes(body, ""),
+            [
+                ("unclosed-fence", 10),
+                ("unclosed-fence", 13),
+                ("unclosed-fence", 17)
             ]
         );
     }

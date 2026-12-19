@@ -243,11 +243,12 @@ pub fn parse(src: &str) -> Result<Document<'_>, Error> {
     };
     let meta = parse_entries(&sections.expect("meta")?, "bad-meta")?;
     let body_section = sections.expect("body")?;
-    let body = block::parse_body(body_section.content, body_section.line + 1)?;
+    let (body, definitions) = block::parse_body(body_section.content, body_section.line + 1)?;
     let mut doc = Document {
         version,
         meta,
         body,
+        definitions,
         style: None,
         assets: Vec::new(),
         layout: None,
@@ -319,9 +320,11 @@ pub fn parse(src: &str) -> Result<Document<'_>, Error> {
                 })
             }
             6 => {
+                let (blocks, definitions) = block::parse_body(section.content, section.line + 1)?;
                 doc.comments = Some(Comments {
                     line: section.line,
-                    blocks: block::parse_body(section.content, section.line + 1)?,
+                    blocks,
+                    definitions,
                 })
             }
             _ => {
@@ -570,6 +573,21 @@ mod tests {
     }
 
     #[test]
+    fn the_comments_section_has_its_own_definitions() {
+        let src = "%PMD-0.1\n%PMD:meta\n%PMD:body\n[a] [b]\n\n[a]: to:body\n%PMD:comments\n::: comment {by=A}\n[a] [b]\n:::\n\n[b]: to:comments\n%PMD:end\n";
+        let doc = parse(src).unwrap();
+        let body = format!("{:?}", doc.body);
+        assert!(body.contains("to:body") && body.contains("[b]"), "{body}");
+        assert!(!body.contains("to:comments"), "{body}");
+        let comments = format!("{:?}", doc.comments.unwrap().blocks);
+        assert!(
+            comments.contains("to:comments") && comments.contains("[a]"),
+            "{comments}"
+        );
+        assert!(!comments.contains("to:body"), "{comments}");
+    }
+
+    #[test]
     fn the_comments_section_is_parsed_as_the_body_is() {
         let src = "%PMD-0.1\n%PMD:meta\ntitle: T\n%PMD:body\ntext\n%PMD:form\n%PMD:comments\n::: comment {#c1 at=1 quote=\"te\" by=\"A B\" date=2026-10-05}\nWhy *this*?\n:::\n\n:: comment {re=c1 by=C}\n%PMD:signature x\n%PMD:end\n";
         let doc = parse(src).unwrap();
@@ -600,9 +618,8 @@ mod tests {
 
     #[test]
     fn body_lines_are_numbered_from_the_file() {
-        let src =
-            "%PMD-0.1\n%PMD:meta\ntitle: T\nlang: en\n%PMD:body\n\n# H\n\n```\nopen\n%PMD:end\n";
-        assert_eq!(code_of(src), ("unclosed-fence", 9));
+        let src = "%PMD-0.1\n%PMD:meta\ntitle: T\nlang: en\n%PMD:body\n\n# H\n\n::: note\nopen\n%PMD:end\n";
+        assert_eq!(code_of(src), ("unclosed-directive", 9));
     }
 
     #[test]

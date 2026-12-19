@@ -18,7 +18,7 @@ The reference implementation of [Portable Markdown](https://github.com/portable-
 The specification and the sample documents are in the `spec` directory, which is the [`spec`](https://github.com/portable-markdown/spec) repository as a submodule. The tests read the samples from there, so clone with it:
 
 ```
-git clone --recurse-submodules git@github.com:portable-markdown/pmd-rs.git
+git clone --recurse-submodules https://github.com/portable-markdown/pmd-rs.git
 ```
 
 In a clone without it, run `git submodule update --init`.
@@ -52,7 +52,7 @@ cargo run --release -p pmd-cli -- <command> <file> [<output>] [<name>=<value>...
 - **Images:** an image named by a path is embedded. An image at a URL is left as a link.
 - **Links:** a link to a heading by the name GitHub gives it, such as `#getting-started`, gives that heading its id. A link to another file is left as its text.
 - **Fonts:** the built-in style embeds the faces the text needs of Noto Serif and Noto Sans Mono, cut down to Latin text. A style sheet given as the third argument takes its place, and the font files it names with `url(<path>)` are embedded.
-- **What PMD has no syntax for:** HTML is kept as the text it is, apart from comments and `<br>`. So are strikethrough, task lists and math.
+- **What PMD has no syntax for:** HTML is not valid in a PMD file. It is kept as the text it is, with a backslash before each `<`, apart from comments, which are left out, and `<br>`, which is a line break. Strikethrough, task lists and math are kept as text too.
 
 What the compiler leaves out or changes is printed as a note with its line. A file that would not be valid PMD, or whose fonts lack a character of its text, is not written, and the error names the line of the Markdown.
 
@@ -75,6 +75,14 @@ cargo test
 
 The layout of each sample is recorded in `crates/pmd-layout/tests/recorded`. After a deliberate change to the layout rules, record them again with `PMD_BLESS=1 cargo test -p pmd-layout recorded_layout`.
 
+How the parser reads each example of the CommonMark specification, beside a CommonMark reader, is recorded in `crates/pmd-compile/tests/commonmark/readings.txt`. After a deliberate change to the parser, record the readings again with `PMD_BLESS=1 cargo test -p pmd-compile --test commonmark`, and look at the lines that changed: one that no longer says `same` is a step back.
+
 ## Licence
 
 MIT. See [`LICENSE`](LICENSE).
+
+One file of the tests is not part of that. [`crates/pmd-compile/tests/commonmark/examples.txt`](crates/pmd-compile/tests/commonmark/examples.txt) holds the Markdown of the examples of the [CommonMark specification](https://spec.commonmark.org/) by John MacFarlane, which is under the [Creative Commons Attribution-ShareAlike 4.0 International License](https://creativecommons.org/licenses/by-sa/4.0/), and so is that file.
+
+The parser holds a table of the characters that Unicode 16.0.0 puts in its general categories of punctuation and of symbols, in [`crates/pmd-parser/src/unicode.rs`](crates/pmd-parser/src/unicode.rs). It comes from the Unicode Character Database, © Unicode, Inc., under the [Unicode License v3](https://www.unicode.org/license.txt).
+
+It also holds the names of characters of the [HTML Standard](https://html.spec.whatwg.org/multipage/named-characters.html), in [`crates/pmd-parser/src/entities.txt`](crates/pmd-parser/src/entities.txt). The standard is © WHATWG (Apple, Google, Mozilla, Microsoft), under the [Creative Commons Attribution 4.0 International License](https://creativecommons.org/licenses/by/4.0/).

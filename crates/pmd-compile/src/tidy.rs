@@ -17,13 +17,17 @@ const LAST_NUMBER: u64 = 999_999_999;
 /// - **Emphasis:** emphasis inside emphasis of its own kind is that
 ///   emphasis, two stretches of one kind that touch are one stretch, and a
 ///   space or a line break at either end of a stretch is outside it.
-///   Where asterisks cannot say that one kind is inside the other, each
-///   stretch is written on its own: emphasis that holds `**a**b**c**`
-///   is `a` in both kinds, `b` in emphasis and `c` in both.
+///   Where neither asterisks nor underscores can say that one kind is
+///   inside the other, as they cannot between two words, each part is a
+///   stretch of its own: emphasis that holds `a` and strong `b` is `a`
+///   in emphasis, next to `b` in both kinds.
 /// - **Lines:** no space stands at the start or the end of a line, and a
 ///   heading or a cell is on one line: a line break in it is a space.
 /// - **Code:** a code span is on one line, and two that touch are one.
-/// - **Lists:** two lists of one kind that follow each other are one list.
+/// - **Links:** a link inside a link is the text that it holds, and the outer
+///   one is the link.
+/// - **HTML:** HTML is the text it is: a tag in a line is text, and a block
+///   of HTML is a paragraph of its lines.
 /// - **Tables:** every row has as many cells as the table has columns.
 /// - **Nothing:** what holds nothing is left out: a paragraph, a list, a
 ///   code span, a stretch of emphasis, and a link or an image with no
@@ -48,28 +52,33 @@ pub fn tidy(blocks: Vec<Block>) -> Vec<Block> {
                 }
                 BlockKind::Paragraph(content)
             }
-            BlockKind::Code { info, text } => {
-                let info = info.replace(['`', '\n', '\r'], " ").trim().to_string();
+            BlockKind::Code { info, text, .. } => {
+                let info = info.replace(['\n', '\r'], " ").trim().to_string();
                 let text = text.replace('\r', "");
-                BlockKind::Code { info, text }
+                BlockKind::Code {
+                    info,
+                    text,
+                    open: false,
+                }
+            }
+            BlockKind::Html(text) => {
+                let mut content = Vec::new();
+                for line in text.lines().filter(|line| !line.trim().is_empty()) {
+                    if !content.is_empty() {
+                        content.push(Inline::SoftBreak);
+                    }
+                    content.push(Inline::Text(line.to_string()));
+                }
+                let content = inlines(content, false);
+                if content.is_empty() {
+                    continue;
+                }
+                BlockKind::Paragraph(content)
             }
             BlockKind::Quote(children) => BlockKind::Quote(tidy(children)),
             BlockKind::List { start, items } => {
-                let mut items: Vec<Vec<Block>> = items.into_iter().map(tidy).collect();
+                let items: Vec<Vec<Block>> = items.into_iter().map(tidy).collect();
                 if items.is_empty() {
-                    continue;
-                }
-                if let Some(Block {
-                    kind:
-                        BlockKind::List {
-                            start: before,
-                            items: held,
-                        },
-                    ..
-                }) = out.last_mut()
-                    && before.is_some() == start.is_some()
-                {
-                    held.append(&mut items);
                     continue;
                 }
                 let room = LAST_NUMBER.saturating_sub(items.len() as u64 - 1);
@@ -209,9 +218,20 @@ fn apart(content: Vec<Inline>) -> Vec<Inline> {
                     stretches(content, within, out);
                     continue;
                 }
-                Inline::Link { target, content } => {
+                Inline::Link {
+                    target,
+                    title,
+                    content,
+                } => {
                     let content = apart(content);
-                    (Inline::Link { target, content }, within)
+                    (
+                        Inline::Link {
+                            target,
+                            title,
+                            content,
+                        },
+                        within,
+                    )
                 }
                 Inline::Directive {
                     name,
@@ -276,6 +296,7 @@ fn settled(content: Vec<Inline>, one_line: bool) -> Vec<Inline> {
 struct Within {
     emph: bool,
     strong: bool,
+    link: bool,
 }
 
 /// The inlines with nothing empty, nothing that touches another of its
@@ -284,7 +305,9 @@ fn settle(content: Vec<Inline>, one_line: bool, within: Within) -> Vec<Inline> {
     let mut out = Vec::new();
     for inline in content {
         match inline {
-            Inline::Text(text) => push(&mut out, Inline::Text(on_one_line(&text))),
+            Inline::Text(text) | Inline::Html(text) => {
+                push(&mut out, Inline::Text(on_one_line(&text)));
+            }
             Inline::Code(text) => push(&mut out, Inline::Code(on_one_line(&text))),
             Inline::SoftBreak | Inline::HardBreak if one_line => {
                 push(&mut out, Inline::Text(" ".to_string()));
@@ -318,19 +341,36 @@ fn settle(content: Vec<Inline>, one_line: bool, within: Within) -> Vec<Inline> {
                     wrap(&mut out, content, Inline::Strong);
                 }
             }
-            Inline::Link { target, content } => {
-                let content = settle(content, one_line, within);
+            Inline::Link {
+                target,
+                title,
+                content,
+            } => {
+                let inside = Within {
+                    link: true,
+                    ..within
+                };
+                let content = settle(content, one_line, inside);
                 match address(&target) {
-                    Some(target) => push(&mut out, Inline::Link { target, content }),
-                    None => content
+                    Some(target) if !within.link => {
+                        push(
+                            &mut out,
+                            Inline::Link {
+                                target,
+                                title,
+                                content,
+                            },
+                        );
+                    }
+                    _ => content
                         .into_iter()
                         .for_each(|inline| push(&mut out, inline)),
                 }
             }
-            Inline::Image { target, alt } => {
+            Inline::Image { target, title, alt } => {
                 let alt = on_one_line(&alt);
                 match address(&target) {
-                    Some(target) => push(&mut out, Inline::Image { target, alt }),
+                    Some(target) => push(&mut out, Inline::Image { target, title, alt }),
                     None => push(&mut out, Inline::Text(alt)),
                 }
             }
@@ -473,7 +513,7 @@ fn trim_starts(content: &mut [Inline], start: &mut bool) {
                 trim_starts(content, start);
                 *start = false;
             }
-            Inline::Code(_) | Inline::Image { .. } => *start = false,
+            Inline::Code(_) | Inline::Image { .. } | Inline::Html(_) => *start = false,
         }
     }
 }
@@ -495,7 +535,7 @@ fn trim_ends(content: &mut [Inline], end: &mut bool) {
                 trim_ends(content, end);
                 *end = false;
             }
-            Inline::Code(_) | Inline::Image { .. } => *end = false,
+            Inline::Code(_) | Inline::Image { .. } | Inline::Html(_) => *end = false,
         }
     }
 }

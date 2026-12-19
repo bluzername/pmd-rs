@@ -83,7 +83,7 @@ fn the_loose_forms_of_markdown_are_written_in_the_one_form_of_pmd() {
         ("# Title #", "# Title"),
         ("_a_ __b__ ___c___ *d* **e**", "*a* **b** ***c*** *d* **e**"),
         ("a\nlazy\n> quote\nlazy", "a\nlazy\n\n> quote\n> lazy"),
-        ("* a\n* b\n\n+ c", "- a\n- b\n- c"),
+        ("* a\n* b\n\n+ c\n- d", "- a\n- b\n\n* c\n\n- d"),
         ("- a\n    - b\n\n      c\n- d", "- a\n  - b\n\n    c\n- d"),
         ("- a\n\n  b\n- c", "- a\n\n  b\n\n- c"),
         ("3) a\n4) b", "3. a\n4. b"),
@@ -93,7 +93,7 @@ fn the_loose_forms_of_markdown_are_written_in_the_one_form_of_pmd() {
         ("a  \nb\\\nc", "a\\\nb\\\nc"),
         (
             "[a][r] [r] [b](<https://x.test/a b> 'title')\n\n[r]: https://x.test/r",
-            "[a](https://x.test/r) [r](https://x.test/r) [b](https://x.test/a%20b)",
+            "[a](https://x.test/r) [r](https://x.test/r) [b](https://x.test/a%20b \"title\")",
         ),
         (
             "<https://x.test> <a@x.test>",
@@ -161,14 +161,86 @@ fn a_footnote_is_a_directive_that_its_reference_links_to() {
 #[test]
 fn html_is_text_but_for_comments_and_line_breaks() {
     let markdown = "a<br>b <!-- c --> <b>d</b>\n\n<!-- e -->\n\n<div>\nf\n</div>";
-    assert_eq!(body(markdown), "a\\\nb  <b>d</b>\n\n<div>\nf\n</div>");
+    // A tag has a backslash before it, so that it is text in the file too.
+    assert_eq!(
+        body(markdown),
+        "a\\\nb  \\<b>d\\</b>\n\n\\<div>\nf\n\\</div>"
+    );
     assert_eq!(
         notes(markdown),
         [
+            "1: a comment in HTML is left out",
             "1: HTML is kept as the text it is",
+            "3: a comment in HTML is left out",
             "5: HTML is kept as the text it is"
         ]
     );
+}
+
+#[test]
+fn a_code_block_with_no_closing_line_is_closed_and_noted() {
+    let markdown = "> ```\n> a\n\nb\n\n```\nc\n```\n\n~~~~ sh\nd\n~~~\n\n";
+    assert_eq!(
+        body(markdown),
+        "> ```\n> a\n> ```\n\nb\n\n```\nc\n```\n\n```sh\nd\n~~~\n\n```"
+    );
+    assert_eq!(
+        notes(markdown),
+        [
+            "1: a code block with no closing line is closed after line 2",
+            "10: a code block with no closing line is closed after line 13"
+        ]
+    );
+}
+
+#[test]
+fn a_definition_that_is_left_out_is_noted() {
+    // A link is written with its target, so no definition is in the body.
+    let markdown = "See [the spec][SPEC] and [c  d][].\n\n[spec]: to:spec\n[Spec]: to:other\n[old]: to:old \"t\"\n[C D]:\n  to:c\n\n- [c d]: to:third\n  [spec]: to:fourth\n";
+    assert_eq!(
+        body(markdown),
+        "See [the spec](to:spec) and [c  d](to:c).\n\n-"
+    );
+    assert_eq!(
+        notes(markdown),
+        [
+            "4: a second definition of a name is left out",
+            "5: a definition that no link and no image names is left out",
+            "9: a second definition of a name is left out",
+            "10: a second definition of a name is left out"
+        ]
+    );
+    // With every definition named once, there is nothing to say.
+    assert_eq!(
+        notes("[a] and [x][B]\n\n[a]: to:a\n[b]: to:b"),
+        [] as [&str; 0]
+    );
+}
+
+#[test]
+fn a_table_row_that_is_filled_or_cut_is_noted() {
+    // A row is written with a cell for each column, as it is read.
+    let markdown = "| Item | Qty | Price |\n|:--|--:|--:|\n| Paper | 2 |\n| Ink | 1 | 9.00 | extra |\n| Pens | 3 | 4.50 |\n";
+    assert_eq!(
+        body(markdown),
+        "| Item | Qty | Price |\n|:--|--:|--:|\n| Paper | 2 |  |\n| Ink | 1 | 9.00 |\n| Pens | 3 | 4.50 |"
+    );
+    assert_eq!(
+        notes(markdown),
+        [
+            "3: a table row with fewer cells than the table has columns is filled with empty cells",
+            "4: a table row with more cells than the table has columns is cut: the cells that have no column are left out"
+        ]
+    );
+    // A pipe that is text makes a cell more: the note is where it is.
+    assert_eq!(
+        notes("Type | Use\n--- | ---\n`a | b` | either\n`a \\| b` | either\n"),
+        [
+            "3: a table row with more cells than the table has columns is cut: the cells that have no column are left out"
+        ]
+    );
+    // A delimiter row under a row of other cells makes no table.
+    assert_eq!(notes("| a | b |\n|---|\n| 1 |\n"), [] as [&str; 0]);
 }
 
 #[test]
@@ -179,6 +251,38 @@ fn the_front_matter_is_the_meta_section() {
     assert_eq!(section(&file, "meta"), expected);
     assert_eq!(section(&file, "body"), "# Not the title");
     assert_eq!(notes(markdown), [] as [&str; 0]);
+
+    // An author under `author` and under `authors` is one author.
+    let markdown = "---\ntitle: T\nauthor: Ada\nauthors: [Ada, Charles]\nkeyword: a\nkeywords: [b, a]\n---\ntext";
+    assert_eq!(
+        section(&compiled(markdown).text, "meta"),
+        "title: T\nauthor: Ada\nauthor: Charles\nkeyword: a\nkeyword: b"
+    );
+    assert_eq!(notes(markdown), [] as [&str; 0]);
+
+    // Text on the lines under its key is one line, as YAML reads it after
+    // `>`. Where YAML keeps a line end, a note says that it is a space.
+    let markdown = "---\ntitle: T\ndescription: >\n  A long\n  \"text\": here.\nsummary: |- # kept\n  One\n  two\nabstract: >\n  One\n\n  two\nlang: en\n---\ntext";
+    assert_eq!(
+        section(&compiled(markdown).text, "meta"),
+        "title: T\ndescription: A long \"text\": here.\nsummary: One two\nabstract: One two\nlang: en"
+    );
+    let expected = [
+        "6: the lines of `summary` are one line in its entry, with a space between them",
+        "9: the lines of `abstract` are one line in its entry, with a space between them",
+    ];
+    assert_eq!(notes(markdown), expected);
+    // A greater-than sign with text after it is a value as any other, and
+    // text that is not there is no entry.
+    let markdown = "---\ntitle: T\nnote: > 3\ndescription: >\nlang: en\n---\ntext";
+    assert_eq!(
+        section(&compiled(markdown).text, "meta"),
+        "title: T\nnote: > 3\nlang: en"
+    );
+    assert_eq!(
+        notes(markdown),
+        ["4: `description: ` is not a meta entry that PMD holds: it is left out"]
+    );
 
     // What PMD would refuse is left out, and said.
     let markdown = "---\ndate: 12 December 2026\ntitle: A\ntitle: B\nnested:\n  key: value\n9lives: no\n---\ntext";
@@ -241,6 +345,21 @@ fn a_dashes_block_does_not_eat_a_fence_around_it() {
 }
 
 #[test]
+fn a_definition_left_out_after_front_matter_is_noted_at_its_own_line() {
+    // The front matter is split off before CommonMark runs, so a left-out
+    // definition's offset lands in the body, not the whole file: the note's
+    // line must add back the lines the front matter itself took, or it
+    // points at the wrong line (here, 2 lines too early).
+    let markdown =
+        "---\ntitle: T\n---\nSee [the spec][spec].\n\n[spec]: to:spec\n[spec]: to:other\n";
+    assert_eq!(body(markdown), "See [the spec](to:spec).");
+    assert_eq!(
+        notes(markdown),
+        ["7: a second definition of a name is left out"]
+    );
+}
+
+#[test]
 fn a_dashes_block_at_the_top_needs_a_non_blank_line_and_a_close_to_be_front_matter() {
     // A `---` at the top of the file followed by a blank line is a
     // thematic break, not the start of front matter: front matter needs a
@@ -277,8 +396,7 @@ fn the_title_is_the_first_heading_if_the_front_matter_has_none() {
 fn an_image_in_a_file_is_embedded() {
     let markdown = "![A chart](chart.svg) ![Again](chart.svg \"title\")\n\n![Spaced](img/my%20chart.svg) ![](dot.png)";
     let file = compiled(markdown).text;
-    let expected =
-        "![A chart](asset:chart) ![Again](asset:chart)\n\n![Spaced](asset:my-chart) ![](asset:dot)";
+    let expected = "![A chart](asset:chart) ![Again](asset:chart \"title\")\n\n![Spaced](asset:my-chart) ![](asset:dot)";
     assert_eq!(section(&file, "body"), expected);
     assert_eq!(assets(&file), ["chart", "my-chart", "dot", "serif-regular"]);
     assert_eq!(
@@ -373,15 +491,23 @@ fn what_markdown_says_in_another_way_is_written_in_the_way_of_pmd() {
         body("text\n\n```\n%PMD:end\n\\%PMD:end\n```"),
         "text\n\n```\n\\%PMD:end\n\\\\%PMD:end\n```"
     );
+    // An info string with a backtick keeps it, after tildes.
+    let markdown = "text\n\n~~~ a `b`\nc\n~~~";
+    assert_eq!(body(markdown), markdown);
     // A code span in a table cell holds a pipe.
     let markdown = "| a |\n|---|\n| `b\\|c` |";
     assert_eq!(body(markdown), markdown);
     assert!(notes(markdown).is_empty());
-    // Strong text that touches both ends of emphasis is beside it.
+    // Emphasis that asterisks cannot say keeps its underscores, and the
+    // other emphasis of the paragraph has them too.
     assert_eq!(
         body("_**a**b**c**_ and *a **b** c*"),
-        "***a****b****c*** and *a **b** c*"
+        "_**a**b**c**_ and _a **b** c_"
     );
+    assert_eq!(body("*a **b** c* and __d__"), "*a **b** c* and **d**");
+    // Emphasis, emphasis in strong text and strong text that touch.
+    assert_eq!(body("*a*__*b*__**c**"), "_a**b**_**c**");
+    assert_eq!(body("x*a*__*b*__**c**y"), "x*a*_**b**_**c**y");
     // A brace in a quoted value does not start the block of a heading.
     assert_eq!(
         body("## Sets {#sets k=\"a {b} c\"}\n\n## GET /users/{id} {.get}"),
@@ -396,13 +522,6 @@ fn what_markdown_says_in_another_way_is_written_in_the_way_of_pmd() {
 
 #[test]
 fn what_pmd_cannot_say_is_an_error_at_its_line() {
-    // Emphasis, emphasis in strong text and strong text that touch: the
-    // asterisks between them pair by the rule of three.
-    let nested = compiled_with("text\n\n*a*__*b*__**c**", None).unwrap_err();
-    assert_eq!(
-        nested.to_string(),
-        "3: emphasis is nested in a way that asterisks cannot say"
-    );
     let deep = format!("text\n\n{}a", "> ".repeat(33));
     let deep = compiled_with(&deep, None).unwrap_err();
     assert_eq!(deep.line, Some(3));

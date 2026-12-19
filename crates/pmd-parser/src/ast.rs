@@ -8,6 +8,8 @@ pub struct Document<'a> {
     /// Metadata entries in file order. Keys may repeat.
     pub meta: Vec<(&'a str, &'a str)>,
     pub body: Vec<Block>,
+    /// The definitions of the body, in the order they are written.
+    pub definitions: Vec<Definition>,
     /// Kept as written. `LAYOUT.md` says how it is read.
     pub style: Option<Raw<'a>>,
     pub assets: Vec<Asset<'a>>,
@@ -151,7 +153,7 @@ fn block_fields<'d>(blocks: &'d [Block], found: &mut Vec<Field<'d>>) {
                 let cells = head.iter().chain(rows).flat_map(|row| &row.cells);
                 cells.for_each(|cell| inline_fields(&cell.content, found));
             }
-            BlockKind::Code { .. } | BlockKind::Rule => {}
+            BlockKind::Code { .. } | BlockKind::Rule | BlockKind::Html(_) => {}
         }
     }
 }
@@ -191,6 +193,26 @@ pub struct Comments {
     /// Line of the section's marker.
     pub line: usize,
     pub blocks: Vec<Block>,
+    /// The definitions of the section, which are apart from the body's.
+    pub definitions: Vec<Definition>,
+}
+
+/// A definition: a name for a target, which a link or an image by reference
+/// names. It is no block, and nothing of it is shown. A document is not
+/// valid with one that nothing names, or with a second one of a name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Definition {
+    /// 1-based line in the file where it starts.
+    pub line: usize,
+    /// Its name as it is written between its brackets.
+    pub name: String,
+    pub target: String,
+    pub title: String,
+    /// The line of the first definition of the name, if this is a later
+    /// one. Only the first is what a link or an image names.
+    pub first: Option<usize>,
+    /// Whether a link or an image names it.
+    pub used: bool,
 }
 
 /// One comment, as its attributes give it. Nothing here is checked.
@@ -294,6 +316,10 @@ pub enum BlockKind {
     Code {
         info: String,
         text: String,
+        /// Whether it starts with a line of backticks or tildes and no line
+        /// closes it, so that it ends with what holds it. A document that
+        /// has one is not valid.
+        open: bool,
     },
     Quote(Vec<Block>),
     /// `start` is the first number of an ordered list, and `None` for a bulleted one.
@@ -308,6 +334,10 @@ pub enum BlockKind {
         rows: Vec<TableRow>,
     },
     Rule,
+    /// HTML as it is written, found where CommonMark finds an HTML block.
+    /// It is never run and never laid out as HTML, and a valid document has
+    /// none.
+    Html(String),
     /// A leaf directive (`:: name`) has no children.
     Directive {
         name: String,
@@ -323,7 +353,14 @@ pub struct TableRow {
     pub line: usize,
     /// The attribute block after the row's last pipe.
     pub attrs: Attrs,
+    /// One cell for each column of the table, whatever the row is written
+    /// with.
     pub cells: Vec<Cell>,
+    /// The number of cells the row is written with, if that is not the
+    /// number of columns: `cells` then has empty cells where the row has
+    /// none, or is without the cells the row has too many. A document that
+    /// has such a row is not valid.
+    pub written: Option<usize>,
 }
 
 /// One cell of a table row.
@@ -383,10 +420,14 @@ pub enum Inline {
     Code(String),
     Link {
         target: String,
+        /// The title of the link, which is empty if it has none.
+        title: String,
         content: Vec<Inline>,
     },
     Image {
         target: String,
+        /// The title of the image, which is empty if it has none.
+        title: String,
         alt: String,
     },
     /// An inline directive: `:name[content]{attributes}`.
@@ -395,6 +436,9 @@ pub enum Inline {
         attrs: Attrs,
         content: Vec<Inline>,
     },
+    /// HTML as it is written, found where CommonMark finds it in a line:
+    /// a tag, a comment and their kind. A valid document has none.
+    Html(String),
     SoftBreak,
     HardBreak,
 }

@@ -1,10 +1,11 @@
 //! Reads Markdown as the blocks of a body.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use pmd_parser::{Align, Attrs, Block, BlockKind, Cell, Inline, TableRow};
 use pulldown_cmark::{
-    Alignment, BlockQuoteKind, CodeBlockKind, Event, LinkType, Options, Parser, Tag,
+    Alignment, BlockQuoteKind, CodeBlockKind, Event, LinkType, Options, Parser, RefDefs, Tag,
 };
 
 /// Something the compiler did that the author may want to know of.
@@ -39,15 +40,23 @@ pub(crate) fn read(source: &str) -> Markdown {
     let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_GFM;
     let mut starts = vec![0];
     starts.extend(body.match_indices('\n').map(|(at, _)| at + 1));
+    let mut parser = Parser::new_ext(body, options).into_offset_iter();
+    let events: Vec<_> = parser.by_ref().collect();
+    let left_out = left_out(body, options, &events, parser.reference_definitions());
     let mut reader = Reader {
         source: body,
-        events: Parser::new_ext(body, options).into_offset_iter().collect(),
+        events,
         at: 0,
         starts,
         line_offset: lines_before,
         notes: Vec::new(),
     };
     let blocks = reader.blocks();
+    for (at, text) in left_out {
+        let line = reader.starts.partition_point(|&start| start <= at) + reader.line_offset;
+        reader.note(line, text);
+    }
+    reader.notes.sort_by_key(|note| note.line);
     Markdown {
         front,
         blocks,
@@ -94,6 +103,99 @@ fn split_front(source: &str) -> (Option<(usize, String)>, usize, &str) {
     }
     // With no closing `---`, there is no front matter: the `---` is a thematic break.
     (None, 0, source)
+}
+
+/// How many definitions of one name are looked for after its first.
+const MAX_AGAIN: usize = 32;
+
+/// The definitions that are not in what is written, each with where it
+/// starts in the source and the note on it: one that no link and no image
+/// names, and a later one of a name that has one already. A link is written
+/// with its target beside it, so the others leave nothing.
+///
+/// `first` is the first definition of each name, which is all that the
+/// reader keeps. A later one is found by reading the source again with
+/// another name given to the ones that are known, which leaves every line
+/// what it was: as often as that turns up one more, up to `MAX_AGAIN` times.
+fn left_out(
+    source: &str,
+    options: Options,
+    events: &[(Event<'_>, Range<usize>)],
+    first: &RefDefs<'_>,
+) -> Vec<(usize, &'static str)> {
+    let mut found = Vec::new();
+    let mut named = HashSet::new();
+    for (event, _) in events {
+        if let Event::Start(Tag::Link { link_type, id, .. } | Tag::Image { link_type, id, .. }) =
+            event
+            && matches!(
+                link_type,
+                LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
+            )
+            && let Some(definition) = first.get(id)
+        {
+            named.insert(definition.span.start);
+        }
+    }
+    // A character that the source does not hold, to make names of.
+    let Some(other) = ('\u{1}'..='\u{8}').find(|&ch| !source.contains(ch)) else {
+        return found;
+    };
+    let mut renamed = String::new();
+    for (_, definition) in first.iter() {
+        if !named.contains(&definition.span.start) {
+            let text = "a definition that no link and no image names is left out";
+            found.push((definition.span.start, text));
+        }
+        if renamed.is_empty() {
+            renamed = source.to_string();
+        }
+        rename(&mut renamed, definition.span.start, other);
+    }
+    for _ in 0..MAX_AGAIN {
+        if renamed.is_empty() {
+            break;
+        }
+        let parser = Parser::new_ext(&renamed, options);
+        let again: Vec<usize> = parser
+            .reference_definitions()
+            .iter()
+            .filter(|(name, _)| first.get(name).is_some())
+            .map(|(_, definition)| definition.span.start)
+            .collect();
+        if again.is_empty() {
+            break;
+        }
+        for start in again {
+            found.push((start, "a second definition of a name is left out"));
+            rename(&mut renamed, start, other);
+        }
+    }
+    found
+}
+
+/// Gives the definition that starts at `start` with its `[` a name made of
+/// `other`, of the length that its name has. Its lines stay as they are.
+fn rename(text: &mut String, start: usize, other: char) {
+    let mut name = String::new();
+    let mut chars = text[start + 1..].chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ']' => break,
+            '\n' => name.push(ch),
+            // A bracket after a backslash is of the name.
+            '\\' => {
+                name.push(other);
+                match chars.next() {
+                    Some('\n') => name.push('\n'),
+                    Some(next) => name.extend(std::iter::repeat_n(other, next.len_utf8())),
+                    None => {}
+                }
+            }
+            _ => name.extend(std::iter::repeat_n(other, ch.len_utf8())),
+        }
+    }
+    text.replace_range(start + 1..start + 1 + name.len(), &name);
 }
 
 struct Reader<'a> {
@@ -147,6 +249,51 @@ impl<'a> Reader<'a> {
         }
         self.end();
         text
+    }
+
+    /// The last line of the code block that is being read, between lines of
+    /// backticks or tildes, if it has no closing line: it ends where what
+    /// holds it ends. `range` is where the block is in the source. A closing
+    /// line is what the block has after its text, or after its first line
+    /// where it has no text.
+    fn left_open(&self, range: &Range<usize>) -> Option<usize> {
+        let texts = self.events[self.at..]
+            .iter()
+            .take_while(|(event, _)| !matches!(event, Event::End(_)))
+            .filter(|(event, _)| matches!(event, Event::Text(_)));
+        let block = &self.source[range.clone()];
+        let first = block.find('\n').map_or(block.len(), |at| at + 1);
+        let text_end = texts
+            .map(|(_, text)| text.end)
+            .max()
+            .unwrap_or(range.start + first)
+            .clamp(range.start, range.end);
+        if self.source[text_end..range.end].contains(['`', '~']) {
+            return None;
+        }
+        let last = range.end.saturating_sub(1).max(range.start);
+        Some(self.starts.partition_point(|&start| start <= last))
+    }
+
+    /// The note on a row of a table that is written with fewer cells than
+    /// the table has columns, or with more: it is read as GitHub Flavored
+    /// Markdown reads it, and written with a cell for each column. `row` is
+    /// where the row is in the source, and `last` where the last of the
+    /// cells is that were read from it. A cell that the row does not have is
+    /// read as nothing at the end of the row, and a cell that has no column
+    /// is not read: the row then has more than a pipe after the last one
+    /// that is.
+    fn uneven(&self, row: &Range<usize>, last: &Range<usize>) -> Option<&'static str> {
+        if last.start >= row.end {
+            return Some(
+                "a table row with fewer cells than the table has columns is filled with empty cells",
+            );
+        }
+        let rest = self.source[last.end..row.end].trim();
+        let rest = rest.strip_prefix('|').unwrap_or(rest);
+        (!rest.trim().is_empty()).then_some(
+            "a table row with more cells than the table has columns is cut: the cells that have no column are left out",
+        )
     }
 
     /// The blocks up to the end of what holds them.
@@ -216,15 +363,31 @@ impl<'a> Reader<'a> {
             }
             Tag::CodeBlock(kind) => {
                 let info = match kind {
-                    CodeBlockKind::Fenced(info) => info.to_string(),
+                    CodeBlockKind::Fenced(info) => {
+                        if let Some(last) = self.left_open(&range) {
+                            let text = format!(
+                                "a code block with no closing line is closed after line {last}"
+                            );
+                            self.note(line, text);
+                        }
+                        info.to_string()
+                    }
                     CodeBlockKind::Indented => String::new(),
                 };
                 let text = self.raw();
                 let text = text.strip_suffix('\n').unwrap_or(&text).to_string();
-                BlockKind::Code { info, text }
+                BlockKind::Code {
+                    info,
+                    text,
+                    open: false,
+                }
             }
             Tag::HtmlBlock => {
-                let html = without_comments(&self.raw());
+                let raw = self.raw();
+                let html = without_comments(&raw);
+                if html.len() < raw.len() {
+                    self.note(line, LEFT_OUT);
+                }
                 let mut content = Vec::new();
                 for text in html.lines().filter(|text| !text.trim().is_empty()) {
                     if !content.is_empty() {
@@ -264,9 +427,12 @@ impl<'a> Reader<'a> {
                         Some(Event::Start(Tag::TableRow)) => false,
                         _ => break,
                     };
+                    let row = self.events[self.at].1.clone();
                     self.at += 1;
                     let mut cells = Vec::new();
+                    let mut last = None;
                     while matches!(self.peek(), Some(Event::Start(Tag::TableCell))) {
+                        last = Some(self.events[self.at].1.clone());
                         self.at += 1;
                         cells.push(Cell {
                             content: self.inlines(),
@@ -276,10 +442,14 @@ impl<'a> Reader<'a> {
                         self.end();
                     }
                     self.end();
+                    if let Some(text) = last.and_then(|last| self.uneven(&row, &last)) {
+                        self.note(line, text);
+                    }
                     let row = TableRow {
                         line,
                         attrs: Attrs::default(),
                         cells,
+                        written: None,
                     };
                     if header {
                         head.push(row);
@@ -347,7 +517,11 @@ impl<'a> Reader<'a> {
                 Event::HardBreak => out.push(Inline::HardBreak),
                 Event::Html(html) | Event::InlineHtml(html) => {
                     let tag: String = html.chars().filter(|ch| !ch.is_whitespace()).collect();
-                    let html = without_comments(&html);
+                    let kept = without_comments(&html);
+                    if kept.len() < html.len() {
+                        self.note(line, LEFT_OUT);
+                    }
+                    let html = kept;
                     if matches!(tag.to_ascii_lowercase().as_str(), "<br>" | "<br/>") {
                         out.push(Inline::HardBreak);
                     } else if !html.is_empty() {
@@ -357,6 +531,7 @@ impl<'a> Reader<'a> {
                 }
                 Event::FootnoteReference(label) => out.push(Inline::Link {
                     target: format!("#{}", footnote_id(&label)),
+                    title: String::new(),
                     content: vec![Inline::Text(format!("[{label}]"))],
                 }),
                 Event::Start(Tag::Emphasis) => {
@@ -372,6 +547,7 @@ impl<'a> Reader<'a> {
                 Event::Start(Tag::Link {
                     link_type,
                     dest_url,
+                    title,
                     ..
                 }) => {
                     let content = self.inlines();
@@ -380,13 +556,21 @@ impl<'a> Reader<'a> {
                         LinkType::Email if !dest_url.contains(':') => format!("mailto:{dest_url}"),
                         _ => dest_url.to_string(),
                     };
-                    out.push(Inline::Link { target, content });
+                    let title = title.to_string();
+                    out.push(Inline::Link {
+                        target,
+                        title,
+                        content,
+                    });
                 }
-                Event::Start(Tag::Image { dest_url, .. }) => {
+                Event::Start(Tag::Image {
+                    dest_url, title, ..
+                }) => {
                     let content = self.inlines();
                     self.end();
                     out.push(Inline::Image {
                         target: dest_url.to_string(),
+                        title: title.to_string(),
                         alt: plain(&content),
                     });
                 }
@@ -470,6 +654,10 @@ pub(crate) fn is_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(part)
 }
 
+/// The note on a comment: it is no text of the document, and PMD has no
+/// place for it.
+const LEFT_OUT: &str = "a comment in HTML is left out";
+
 /// HTML without its comments.
 fn without_comments(html: &str) -> String {
     let mut out = String::new();
@@ -491,7 +679,7 @@ pub(crate) fn plain(inlines: &[Inline]) -> String {
     let mut out = String::new();
     for inline in inlines {
         match inline {
-            Inline::Text(text) | Inline::Code(text) => out.push_str(text),
+            Inline::Text(text) | Inline::Code(text) | Inline::Html(text) => out.push_str(text),
             Inline::Emph(content)
             | Inline::Strong(content)
             | Inline::Link { content, .. }
@@ -501,4 +689,298 @@ pub(crate) fn plain(inlines: &[Inline]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read;
+
+    /// Numbers to pick from, one after another, the same on every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % sides as u64) as usize
+        }
+    }
+
+    /// What a line starts with: the marks of quotes and of list items, and
+    /// spaces.
+    const HOLDS: [&str; 12] = [
+        "", "", "", "", "> ", ">", "- ", "1. ", "  ", "   ", "    ", "> > ",
+    ];
+
+    /// What follows the start of a line: lines that open a code block, or
+    /// close one, or do neither.
+    const FENCES: [&str; 14] = [
+        "```",
+        "```",
+        "````",
+        "~~~",
+        "~~~~~",
+        "``` rust",
+        "~~~ a `b`",
+        "~~~ ~~",
+        "``` ",
+        "text",
+        "code",
+        "",
+        "",
+        "# heading",
+    ];
+
+    /// The note on a code block with no closing line is on the blocks that a
+    /// reader of PMD finds open in the same text, and on no other: the lines
+    /// of the notes on made-up Markdown are the lines of its errors.
+    #[test]
+    fn a_code_block_with_no_closing_line_has_a_note() {
+        let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+        let (mut read_both, mut open) = (0, 0);
+        for _ in 0..20_000 {
+            let mut body = String::new();
+            for _ in 0..1 + dice.roll(8) {
+                for _ in 0..dice.roll(3) {
+                    body.push_str(HOLDS[dice.roll(HOLDS.len())]);
+                }
+                body.push_str(FENCES[dice.roll(FENCES.len())]);
+                body.push('\n');
+            }
+            let file = format!("%PMD-0.1\n%PMD:meta\ntitle: -\n%PMD:body\n{body}\n%PMD:end\n");
+            let Ok(document) = pmd_parser::parse(&file) else {
+                continue;
+            };
+            read_both += 1;
+            // The body starts on the fifth line of the file.
+            let errors: Vec<usize> = pmd_parser::check(&document)
+                .iter()
+                .filter(|error| error.code == "unclosed-fence")
+                .map(|error| error.line - 4)
+                .collect();
+            let notes: Vec<usize> = read(&body)
+                .notes
+                .iter()
+                .filter(|note| note.text.contains("no closing line"))
+                .map(|note| note.line)
+                .collect();
+            open += usize::from(!errors.is_empty());
+            assert_eq!(notes, errors, "{body:?}");
+        }
+        // Enough of the bodies have a block left open for this to say something.
+        assert!(
+            read_both > 19_000 && open > 10_000,
+            "{read_both} bodies read, {open} with a code block left open"
+        );
+    }
+
+    /// What a line with definitions and names is made of.
+    const NAMES: [&str; 40] = [
+        "[a]: x:a",
+        "[b]: <x:b> 'title'",
+        "[A]: x:other",
+        "[c d]: x:c \"t\"",
+        "[a]:",
+        "[b]: x:b \"t\" no",
+        "[e]: x:e (t",
+        "x:y",
+        "'t'",
+        "text",
+        "more",
+        "",
+        "",
+        "",
+        "===",
+        "# [a]",
+        "[a]",
+        "[b]",
+        "[c  D]",
+        "[e]",
+        "[a][b]",
+        "[a][]",
+        "[b][x]",
+        "[x][a]",
+        "[x]",
+        "![a]",
+        "![x][b]",
+        "*[a*]",
+        "[a](x:q)",
+        "[*a*][b]",
+        "`[a]`",
+        "[a",
+        "]",
+        "[",
+        "[]",
+        "(x:r)",
+        "[a [b] c]",
+        "[a [x] c][b]",
+        "\\[a]",
+        "[x]: x:x",
+    ];
+
+    /// The notes on the definitions that are left out are on the definitions
+    /// that a reader of PMD reports in the same text, and on no other: the
+    /// lines of the two notes on made-up Markdown are the lines of the two
+    /// errors. Left out, as in the test of links by reference beside a
+    /// CommonMark reader: a backslash and a bracket straight after a bracket,
+    /// and a definition in a quote or a list item with its target on a line
+    /// of its own.
+    #[test]
+    fn a_definition_that_is_left_out_has_a_note() {
+        let starts = ["", "", "", "", "> ", "- ", "1. ", "  ", "    "];
+        let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+        let (mut read_both, mut unused, mut again) = (0, 0, 0);
+        for _ in 0..30_000 {
+            let mut body = String::new();
+            for _ in 0..1 + dice.roll(8) {
+                for _ in 0..dice.roll(3) {
+                    body.push_str(starts[dice.roll(starts.len())]);
+                }
+                for nth in 0..dice.roll(4) {
+                    let at_start = body.is_empty() || body.ends_with('\n');
+                    let name = NAMES[dice.roll(NAMES.len())];
+                    let space = nth > 0 && dice.roll(2) == 0 && !at_start;
+                    let escaped = name.starts_with("\\[") && body.ends_with(']');
+                    let directive = name.starts_with(char::is_alphabetic) && body.ends_with(':');
+                    if space || escaped || directive {
+                        body.push(' ');
+                    }
+                    body.push_str(name);
+                }
+                let line = body.rsplit('\n').next().unwrap_or_default();
+                if line.trim_end().ends_with("]:") && line.starts_with(['>', '-', '1']) {
+                    body.push_str(" x:y");
+                }
+                body.push('\n');
+            }
+            if dice.roll(2) == 0 {
+                body.push_str("\n[a]: x:last\n[b]: x:b\n");
+            }
+            let file = format!("%PMD-0.1\n%PMD:meta\ntitle: -\n%PMD:body\n{body}\n%PMD:end\n");
+            let Ok(document) = pmd_parser::parse(&file) else {
+                continue;
+            };
+            read_both += 1;
+            // The body starts on the fifth line of the file.
+            let errors: Vec<(usize, bool)> = pmd_parser::check(&document)
+                .iter()
+                .filter(|error| error.code.ends_with("-definition"))
+                .map(|error| (error.line - 4, error.code == "duplicate-definition"))
+                .collect();
+            let notes: Vec<(usize, bool)> = read(&body)
+                .notes
+                .iter()
+                .filter(|note| note.text.contains("definition"))
+                .map(|note| (note.line, note.text.contains("second")))
+                .collect();
+            unused += usize::from(errors.iter().any(|error| !error.1));
+            again += usize::from(errors.iter().any(|error| error.1));
+            assert_eq!(notes, errors, "{body:?}");
+        }
+        // Enough of the bodies have a definition of each kind for this to say
+        // something.
+        assert!(
+            read_both > 29_000 && unused > 8_000 && again > 1_000,
+            "{read_both} bodies read, {unused} with a definition that nothing names, {again} \
+             with a second definition of a name"
+        );
+    }
+
+    /// What a line of Markdown with tables is: rows of one to four cells,
+    /// rows that can be delimiter rows, and lines that end a table.
+    const ROWS: [&str; 20] = [
+        "| a |",
+        "| a | b |",
+        "| 1 | 2 | 3 |",
+        "| x | y | z | w |",
+        "| *a* | `b` |",
+        "| a \\| b | c |",
+        "| `a \\| b` | [x](x:y) |",
+        "| |",
+        "| a | |",
+        "| a | b ||",
+        "|| b |",
+        "|---|",
+        "|---|---|",
+        "|:--|--:|",
+        "| :-: | - | --- |",
+        "|-|-|-|-|",
+        "",
+        "",
+        "# heading",
+        "***",
+    ];
+
+    /// A header row and a delimiter row of as many cells, which start a
+    /// table.
+    const HEADS: [(&str, &str); 4] = [
+        ("| a |", "|---|"),
+        ("| a | b |", "|---|:-:|"),
+        ("| a | b | c |", "|:--|--:|---|"),
+        ("|a|b|c|d|", "|-|-|-|-|"),
+    ];
+
+    /// What every line of it starts with: the start of the first line, and
+    /// of the lines after it.
+    const BEFORE: [(&str, &str); 6] = [
+        ("", ""),
+        ("", ""),
+        ("", ""),
+        ("> ", "> "),
+        ("- ", "  "),
+        ("  ", "  "),
+    ];
+
+    /// The notes on the rows of a table that are filled or cut are on the
+    /// rows that a reader of PMD reports in the same text, and on no other:
+    /// the lines and the kinds of the notes on made-up Markdown are those of
+    /// its errors.
+    #[test]
+    fn a_table_row_that_is_filled_or_cut_has_a_note() {
+        let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+        let (mut filled, mut cut) = (0, 0);
+        for _ in 0..30_000 {
+            let (first, after) = BEFORE[dice.roll(BEFORE.len())];
+            let mut body = String::new();
+            let mut push = |text: &str| {
+                body.push_str(if body.is_empty() { first } else { after });
+                body.push_str(text);
+                body.push('\n');
+            };
+            for _ in 0..2 + dice.roll(8) {
+                if dice.roll(4) == 0 {
+                    let (header, delimiter) = HEADS[dice.roll(HEADS.len())];
+                    push(header);
+                    push(delimiter);
+                } else {
+                    push(ROWS[dice.roll(ROWS.len())]);
+                }
+            }
+            let file = format!("%PMD-0.1\n%PMD:meta\ntitle: -\n%PMD:body\n{body}\n%PMD:end\n");
+            let document = pmd_parser::parse(&file).unwrap();
+            // The body starts on the fifth line of the file. A row with too
+            // many cells is told how a pipe is written that is text.
+            let errors: Vec<(usize, bool)> = pmd_parser::check(&document)
+                .iter()
+                .filter(|error| error.code == "bad-table")
+                .map(|error| (error.line - 4, error.message.contains("pipe")))
+                .collect();
+            let notes: Vec<(usize, bool)> = read(&body)
+                .notes
+                .iter()
+                .filter(|note| note.text.contains("table row"))
+                .map(|note| (note.line, note.text.contains("cut")))
+                .collect();
+            filled += usize::from(errors.iter().any(|(_, cut)| !cut));
+            cut += usize::from(errors.iter().any(|(_, cut)| *cut));
+            assert_eq!(notes, errors, "{body:?}");
+        }
+        // Enough of the texts have a row of each kind for this to say
+        // something.
+        assert!(
+            filled > 8_000 && cut > 8_000,
+            "{filled} with a row that is filled, {cut} with one that is cut"
+        );
+    }
 }

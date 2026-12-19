@@ -63,6 +63,76 @@ fn text_is_escaped_where_it_would_be_markup() {
         written(vec![text("snake_case_name and a_b")]),
         "snake_case_name and a_b"
     );
+    // An ampersand is escaped where a name or a number and a semicolon
+    // follow it.
+    assert_eq!(
+        written(vec![text("&copy; &#169; &#xA9; & AT&T &a b; &;")]),
+        r"\&copy; \&#169; \&#xA9; & AT&T &a b; &;"
+    );
+    // An underscore is escaped where it could open emphasis or close it,
+    // and at either end of the text, where what is beside it is not known.
+    assert_eq!(written(vec![text("a _b_ c")]), r"a \_b\_ c");
+    assert_eq!(written(vec![text("a_ and (_b)")]), r"a\_ and (\_b)");
+    assert_eq!(written(vec![text("_a")]), r"\_a");
+    assert_eq!(written(vec![text("a __ b_")]), r"a __ b\_");
+}
+
+#[test]
+fn white_space_that_would_be_lost_is_written_by_its_number() {
+    // A space and a tab at the start and the end of a line.
+    assert_eq!(written(vec![text(" a ")]), "&#32;a&#32;");
+    assert_eq!(written(vec![text("\ta  b\t")]), "&#9;a  b&#9;");
+    assert_eq!(written(vec![text(" ")]), "&#32;");
+    assert_eq!(written(vec![text("   ")]), "&#32; &#32;");
+    assert_eq!(written(vec![text(" - no item")]), "&#32;- no item");
+    let lines = vec![
+        text("a "),
+        Inline::SoftBreak,
+        text(" b "),
+        Inline::HardBreak,
+        text(" c"),
+    ];
+    assert_eq!(written(lines), "a&#32;\n&#32;b&#32;\\\n&#32;c");
+    // Other white space is not trimmed there.
+    assert_eq!(written(vec![text("\u{a0}a\u{a0}")]), "\u{a0}a\u{a0}");
+    // A line end in text would end the line.
+    assert_eq!(written(vec![text("a\nb\r")]), "a&#10;b&#13;");
+    // Inside emphasis, any white space at an end would stop the marks from
+    // opening or closing.
+    let emph = Inline::Emph(vec![text(" a\u{a0}")]);
+    assert_eq!(written(vec![text("b "), emph]), "b *&#32;a&#160;*");
+    let strong = Inline::Strong(vec![text("\ta ")]);
+    assert_eq!(written(vec![strong]), "**&#9;a&#32;**");
+    // Between brackets it stays as it is.
+    let link = Inline::Link {
+        target: "x:b".to_string(),
+        title: String::new(),
+        content: vec![text(" a ")],
+    };
+    assert_eq!(written(vec![link]), "[ a ](x:b)");
+    // In a heading and in a cell as in a line.
+    let heading = block(BlockKind::Heading {
+        level: 2,
+        attrs: Attrs::default(),
+        content: vec![text(" a ")],
+    });
+    assert_eq!(body(&[heading]).unwrap(), "## &#32;a&#32;");
+    let row = TableRow {
+        line: 0,
+        attrs: Attrs::default(),
+        written: None,
+        cells: vec![Cell {
+            content: vec![text(" a ")],
+            plain: false,
+            join: None,
+        }],
+    };
+    let table = BlockKind::Table {
+        align: vec![Align::None],
+        head: vec![row],
+        rows: Vec::new(),
+    };
+    assert_eq!(body(&[block(table)]).unwrap(), "| &#32;a&#32; |\n|---|");
 }
 
 #[test]
@@ -70,15 +140,33 @@ fn the_start_of_a_line_is_escaped_where_it_would_start_a_block() {
     for (line, expected) in [
         ("# no heading", r"\# no heading"),
         ("#hashtag", "#hashtag"),
+        ("##", r"\##"),
+        ("#\tno heading", "\\#\tno heading"),
         ("> no quote", r"\> no quote"),
         ("- no list", r"\- no list"),
         ("-5 degrees", "-5 degrees"),
         ("+ no list", r"\+ no list"),
         ("1986. A year", r"1986\. A year"),
+        ("1986) A year", r"1986\) A year"),
+        ("(1986) A year", "(1986) A year"),
         ("3.14 is near", "3.14 is near"),
         ("---", r"\---"),
+        ("-----", r"\-----"),
+        ("--", r"\--"),
+        ("=", r"\="),
+        ("====", r"\===="),
+        ("= =", "= ="),
+        ("_ _ _", r"\_ _ \_"),
+        ("__", r"\_\_"),
+        ("a__b _ c", "a__b _ c"),
+        ("+", r"\+"),
+        ("-\tno item", "\\-\tno item"),
+        ("+\tno item", "\\+\tno item"),
+        ("1.\tno item", "1\\.\tno item"),
         ("| no | table |", r"\| no | table |"),
         (":: note", r"\:: note"),
+        ("~~~ no code", r"\~~~ no code"),
+        ("~~ no code", "~~ no code"),
         ("%PMD:end", r"\%PMD:end"),
     ] {
         assert_eq!(written(vec![text(line)]), expected);
@@ -102,13 +190,47 @@ fn a_code_block_is_fenced_by_more_backticks_than_a_line_of_it() {
     let code = |text: &str| BlockKind::Code {
         info: "md".to_string(),
         text: text.to_string(),
+        open: false,
     };
     assert_eq!(
         body(&[block(code("a\n```\nb"))]).unwrap(),
         "````md\na\n```\nb\n````"
     );
+    // Up to three spaces before the backticks, and the line would close it too.
+    assert_eq!(
+        body(&[block(code("a\n   ````\nb"))]).unwrap(),
+        "`````md\na\n   ````\nb\n`````"
+    );
+    assert_eq!(
+        body(&[block(code("a\n    ````\nb"))]).unwrap(),
+        "```md\na\n    ````\nb\n```"
+    );
     assert_eq!(body(&[block(code("a\n\n"))]).unwrap(), "```md\na\n\n\n```");
     assert_eq!(body(&[block(code(""))]).unwrap(), "```md\n```");
+    // An info string with a backtick goes after tildes, and then a line of
+    // tildes would close the block.
+    let told = |info: &str, text: &str| {
+        let kind = BlockKind::Code {
+            info: info.to_string(),
+            text: text.to_string(),
+            open: false,
+        };
+        body(&[block(kind)]).unwrap()
+    };
+    assert_eq!(
+        told("a `b` ~c", "d\n```\n~~~"),
+        "~~~~ a `b` ~c\nd\n```\n~~~\n~~~~"
+    );
+    assert_eq!(told("~`", ""), "~~~ ~`\n~~~");
+    // A space at an end of the info string would be trimmed.
+    assert_eq!(told(" a b\t", "c"), "```&#32;a b&#9;\nc\n```");
+    // One that was read with no closing line is written with it.
+    let open = BlockKind::Code {
+        info: String::new(),
+        text: "a".to_string(),
+        open: true,
+    };
+    assert_eq!(body(&[block(open)]).unwrap(), "```\na\n```");
 }
 
 #[test]
@@ -117,6 +239,7 @@ fn a_code_block_shows_a_section_marker_after_a_backslash() {
         block(BlockKind::Code {
             info: String::new(),
             text: text.to_string(),
+            open: false,
         })
     };
     assert_eq!(
@@ -164,6 +287,34 @@ fn lists_are_indented_by_the_width_of_their_markers() {
         body(&[loose]).unwrap(),
         "9. nine\n\n   more\n\n10. ten\n\n11."
     );
+    // A rule that starts an item has asterisks after a hyphen, where
+    // hyphens would make the whole line a rule.
+    let rule = || block(BlockKind::Rule);
+    let ruled = vec![
+        list(None, vec![item(vec![rule(), rule()])]),
+        list(None, vec![item(vec![rule()])]),
+        list(Some(1), vec![item(vec![rule()])]),
+        list(None, vec![item(vec![list(None, vec![item(vec![rule()])])])]),
+    ];
+    assert_eq!(
+        body(&ruled).unwrap(),
+        "- ***\n\n  ---\n\n* ---\n\n1. ---\n\n- * ---"
+    );
+    // A list that starts an item has the other bullet, or three items
+    // that hold nothing, one inside another, would be a rule.
+    let empty = list(None, vec![item(vec![])]);
+    let inside = list(None, vec![item(vec![empty])]);
+    let deep = list(None, vec![item(vec![inside])]);
+    assert_eq!(body(&[deep]).unwrap(), "- * -");
+    // A list whose first item holds nothing comes after a blank line under
+    // a paragraph: its marker alone would go on with the paragraph, and a
+    // hyphen would make the paragraph a heading.
+    for (start, written) in [(None, "- a\n\n  -"), (Some(1), "- a\n\n  1.")] {
+        let empty = list(start, vec![item(vec![])]);
+        let over = list(None, vec![item(vec![paragraph(vec![text("a")]), empty])]);
+        assert_eq!(body(std::slice::from_ref(&over)).unwrap(), written);
+        assert_eq!(read(written), bare(&[over]));
+    }
 }
 
 #[test]
@@ -176,6 +327,7 @@ fn a_table_keeps_its_pipes_and_its_attributes() {
     let row = |cells: Vec<Cell>, attrs: Attrs| TableRow {
         line: 0,
         attrs,
+        written: None,
         cells,
     };
     let named = Attrs {
@@ -198,6 +350,7 @@ fn a_table_keeps_its_pipes_and_its_attributes() {
             vec![
                 cell(vec![Inline::Link {
                     target: "https://x.test/a|b".to_string(),
+                    title: String::new(),
                     content: vec![text("x")],
                 }]),
                 cell(vec![text("1")]),
@@ -209,6 +362,154 @@ fn a_table_keeps_its_pipes_and_its_attributes() {
     });
     let expected = "| a\\|b |  | c | < |\n|:--|--:|:-:|---|\n| [x](https://x.test/a\\|b) | 1 | **2** | {k=v} | {#total .sum is=\"a + b\"}";
     assert_eq!(body(&[table]).unwrap(), expected);
+}
+
+#[test]
+fn an_angle_bracket_that_would_start_an_address_or_html_is_escaped() {
+    for (line, expected) in [
+        ("<https://example.org/>", r"\<https://example.org/>"),
+        ("<me@example.org> and <b>", r"\<me@example.org> and \<b>"),
+        ("a < b > c, 1<2, <", "a < b > c, 1<2, <"),
+        // A tag, a comment and their kind are text only after a backslash.
+        ("if a<b and c>d", r"if a\<b and c>d"),
+        (
+            "</b> <!-- c --> <?d?> <!E> <![CDATA[f]]>",
+            r"\</b> \<!-- c --> \<?d?> \<!E> \<![CDATA[f]]>",
+        ),
+        ("<div>", r"\<div>"),
+    ] {
+        let block = paragraph(vec![text(line)]);
+        assert_eq!(body(std::slice::from_ref(&block)).unwrap(), expected);
+        assert_eq!(read(expected), bare(&[block]), "{expected}");
+    }
+}
+
+#[test]
+fn html_is_written_as_it_is_and_tidied_into_text() {
+    let html = |text: &str| Inline::Html(text.to_string());
+    let blocks = vec![
+        paragraph(vec![
+            text("a "),
+            html("<b c=\"d\">"),
+            text("e"),
+            html("</b>"),
+        ]),
+        block(BlockKind::Html("<div>\n  f\n</div>".to_string())),
+        block(BlockKind::Html("<!-- g\n\nh -->".to_string())),
+    ];
+    // As it is written, it is read as the HTML it is.
+    let written = "a <b c=\"d\">e</b>\n\n<div>\n  f\n</div>\n\n<!-- g\n\nh -->";
+    assert_eq!(body(&blocks).unwrap(), written);
+    assert_eq!(read(written), bare(&blocks));
+    // Tidied, it is the text it is, which is written with backslashes.
+    let tidied = tidy(blocks);
+    assert_eq!(
+        body(&tidied).unwrap(),
+        "a \\<b c=\"d\">e\\</b>\n\n\\<div>\nf\n\\</div>\n\n\\<!-- g\nh -->"
+    );
+    let no_html = |block: &Block| !matches!(block.kind, BlockKind::Html(_));
+    assert!(tidied.iter().all(no_html));
+    // HTML that is not HTML where it stands is refused.
+    let wrong = paragraph(vec![html("<b")]);
+    assert!(body(&[wrong]).is_err());
+}
+
+#[test]
+fn text_that_looks_like_a_definition_is_written_with_a_backslash() {
+    for (source, written) in [
+        (r"\[a]: b:c", r"\[a]: b:c"),
+        ("\\[a]:\nb:c 'd'", "\\[a]:\nb:c 'd'"),
+        (r"\[*a*]: b", r"\[*a*]: b"),
+        (
+            "- \\[a]: b\n\n> c\n> \\[a]: b",
+            "- \\[a]: b\n\n> c\n> [a]: b",
+        ),
+        // A link and a bracket with no colon after it need none.
+        ("[a](b:c): d", "[a](b:c): d"),
+        (r"\[a] : b", "[a] : b"),
+        // A link by reference is written with its target, and its
+        // definition is not written.
+        (
+            "[a][b] ![c] [b][]\n\n[b]: x:b 'B'\n[c]: <x:c>",
+            "[a](x:b \"B\") ![c](x:c) [b](x:b \"B\")",
+        ),
+    ] {
+        let blocks = read(source);
+        assert_eq!(body(&blocks).unwrap(), written);
+        assert_eq!(read(written), blocks, "{source}");
+    }
+}
+
+#[test]
+fn html_is_written_where_it_is_read_as_the_html_it_is() {
+    for (source, written) in [
+        // A line inside a tag has no backslash, where a line of text has one.
+        ("a <!b\n1.\n2. c> d\n2\\. e", "a <!b\n1.\n2. c> d\n2\\. e"),
+        // A later line of a paragraph that starts with a tag is four
+        // spaces in: at the start of the line it would start a block.
+        ("1.   a\n    <p> b", "1. a\n       <p> b"),
+        // HTML that starts with a space is under the marker of its item.
+        ("-\n   <p>\n\n  b", "-\n   <p>\n\n  b"),
+        // A list before HTML that starts with a space is written wide.
+        ("-   a\n  <p>", "-   a\n\n  <p>"),
+        ("2. a\n\n   - b\n\n  <p>", "2.  a\n    - b\n\n  <p>"),
+        ("-\n  ---\n <p>", "-   ***\n\n <p>"),
+    ] {
+        let blocks = read(source);
+        assert_eq!(body(&blocks).unwrap(), written);
+        assert_eq!(read(written), blocks, "{source}");
+    }
+}
+
+#[test]
+fn a_hash_at_the_end_of_a_heading_is_escaped() {
+    let heading = |word: &str| {
+        block(BlockKind::Heading {
+            level: 2,
+            attrs: Attrs::default(),
+            content: vec![text(word)],
+        })
+    };
+    assert_eq!(body(&[heading("C#")]).unwrap(), r"## C\#");
+    assert_eq!(body(&[heading("a #")]).unwrap(), r"## a \#");
+    assert_eq!(body(&[heading("#")]).unwrap(), r"## \#");
+    assert_eq!(body(&[heading("# a")]).unwrap(), "## # a");
+}
+
+#[test]
+fn a_heading_over_more_than_one_line_has_a_line_under_it() {
+    let heading = |level: u8, content: Vec<Inline>, attrs: Attrs| {
+        block(BlockKind::Heading {
+            level,
+            attrs,
+            content,
+        })
+    };
+    let two = || vec![text("a"), Inline::SoftBreak, text("# b #")];
+    assert_eq!(
+        body(&[heading(1, two(), Attrs::default())]).unwrap(),
+        "a\n\\# b #\n==="
+    );
+    let id = Attrs {
+        id: Some("set".to_string()),
+        ..Attrs::default()
+    };
+    let broken = vec![text("a"), Inline::HardBreak, text("b {c}")];
+    assert_eq!(
+        body(&[heading(2, broken, id)]).unwrap(),
+        "a\\\nb \\{c} {#set}\n---"
+    );
+    // On one line it has its hashes, as before.
+    let one = vec![text("a b")];
+    assert_eq!(body(&[heading(1, one, Attrs::default())]).unwrap(), "# a b");
+    // Only the first two levels have a line to put under the text.
+    assert!(body(&[heading(3, two(), Attrs::default())]).is_err());
+    // In a list item, the lines are as far in as the first.
+    let item = block(BlockKind::List {
+        start: None,
+        items: vec![vec![heading(2, two(), Attrs::default())]],
+    });
+    assert_eq!(body(&[item]).unwrap(), "- a\n  \\# b #\n  ---");
 }
 
 #[test]
@@ -250,7 +551,7 @@ fn tidying_makes_a_tree_that_can_be_written() {
             "*a bc*",
         ),
         (vec![strong(vec![emph(vec![text("a")])])], "***a***"),
-        // Strong text that touches both ends of emphasis is beside it.
+        // Strong text that touches both ends of emphasis stays inside it.
         (
             vec![emph(vec![
                 strong(vec![text("a")]),
@@ -259,9 +560,9 @@ fn tidying_makes_a_tree_that_can_be_written() {
                 text("d"),
                 strong(vec![text("e")]),
             ])],
-            "***a****b* ***c****d****e***",
+            "_**a**b **c**d**e**_",
         ),
-        // Only where it has to be.
+        // Underscores where asterisks would not do, in a line that has both.
         (
             vec![
                 emph(vec![text("a"), strong(vec![text("b")])]),
@@ -272,7 +573,7 @@ fn tidying_makes_a_tree_that_can_be_written() {
                     strong(vec![text("e")]),
                 ]),
             ],
-            "*a**b*** ***c****d****e***",
+            "_a**b**_ _**c**d**e**_",
         ),
         // Two code spans that touch are one.
         (
@@ -294,6 +595,7 @@ fn tidying_makes_a_tree_that_can_be_written() {
             vec![
                 Inline::Link {
                     target: " ".to_string(),
+                    title: String::new(),
                     content: vec![text("a")],
                 },
                 text(" b"),
@@ -303,6 +605,7 @@ fn tidying_makes_a_tree_that_can_be_written() {
         (
             vec![Inline::Link {
                 target: "https://x.test/a b".to_string(),
+                title: String::new(),
                 content: vec![text("a")],
             }],
             "[a](https://x.test/a%20b)",
@@ -312,17 +615,31 @@ fn tidying_makes_a_tree_that_can_be_written() {
         let tidied = tidy(vec![paragraph(content)]);
         assert_eq!(body(&tidied).unwrap(), expected);
     }
+    // A link in a link is the text it holds.
+    let link = |target: &str, content: Vec<Inline>| Inline::Link {
+        target: target.to_string(),
+        title: String::new(),
+        content,
+    };
+    let inner = Inline::Emph(vec![link("x:1", vec![text("b")])]);
+    let outer = link("x:2", vec![text("a "), inner, text(" c")]);
+    let tidied = tidy(vec![paragraph(vec![outer])]);
+    assert_eq!(body(&tidied).unwrap(), "[a *b* c](x:2)");
     // Nothing is left of a paragraph of spaces.
     assert!(tidy(vec![paragraph(vec![text("  "), Inline::SoftBreak])]).is_empty());
-    // Two lists of one kind that follow each other are one list.
-    let list = |word: &str| {
+    // Two lists that follow each other stay two, each with a mark of its own.
+    let list = |start: Option<u64>, word: &str| {
         block(BlockKind::List {
-            start: None,
+            start,
             items: vec![vec![paragraph(vec![text(word)])]],
         })
     };
-    assert_eq!(body(&tidy(vec![list("a"), list("b")])).unwrap(), "- a\n- b");
-    assert!(body(&[list("a"), list("b")]).is_err());
+    let numbered = vec![list(Some(1), "a"), list(Some(1), "b"), list(Some(4), "c")];
+    assert_eq!(tidy(numbered.clone()), numbered);
+    assert_eq!(body(&numbered).unwrap(), "1. a\n\n1) b\n\n4. c");
+    let bulleted = vec![list(None, "a"), list(None, "b"), list(None, "c")];
+    assert_eq!(tidy(bulleted.clone()), bulleted);
+    assert_eq!(body(&bulleted).unwrap(), "- a\n\n* b\n\n- c");
 }
 
 /// A source of numbers that is the same on every run.
@@ -346,9 +663,18 @@ impl Dice {
             "a", "b", "word", " ", " ", " ", "*", "**", "`", "```", "[", "]", "(", ")", "!", ":",
             "::", ":::", "note", "{", "}", "{#a}", "|", "\\", "#", "# ", "> ", "- ", "+ ", "1. ",
             "12.", "-", "---", "%PMD:", "<", "^", "_", "~~", "é", "\u{a0}", "\t", "=", "\"", ".",
+            "&", "&amp;", "&#", "1;", ";",
         ];
         let count = 1 + self.roll(6);
         (0..count).map(|_| self.pick(PIECES)).collect()
+    }
+
+    /// A title, for one link or image in three.
+    fn title(&mut self) -> String {
+        match self.roll(3) {
+            0 => self.text(),
+            _ => String::new(),
+        }
     }
 
     fn attrs(&mut self) -> Attrs {
@@ -385,10 +711,12 @@ impl Dice {
                 }
                 9 => Inline::Link {
                     target: format!("https://x.test/{}", self.text()),
+                    title: self.title(),
                     content: self.inlines(depth - 1),
                 },
                 _ => Inline::Image {
                     target: "asset:logo".to_string(),
+                    title: self.title(),
                     alt: self.text(),
                 },
             };
@@ -412,17 +740,21 @@ impl Dice {
                 content: self.inlines(2),
             },
             3 => BlockKind::Code {
-                info: self.pick(&["", "rust", "a b"]).to_string(),
+                info: self
+                    .pick(&["", "rust", "a b", "a\\+b &amp; c\\\\"])
+                    .to_string(),
                 text: (0..self.roll(4))
                     .map(|_| self.text())
                     .collect::<Vec<_>>()
                     .join("\n"),
+                open: false,
             },
             4 => {
                 let columns = 1 + self.roll(3);
                 let row = |dice: &mut Dice| TableRow {
                     line: 0,
                     attrs: Attrs::default(),
+                    written: None,
                     cells: (0..columns)
                         .map(|_| Cell {
                             content: dice.inlines(2),
@@ -483,7 +815,7 @@ fn beyond_words(blocks: &[Block]) -> bool {
 #[test]
 fn any_tidy_tree_is_written_as_it_is_read() {
     let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
-    let mut written = 0;
+    let (mut written, mut nested, mut beside) = (0, 0, 0);
     for round in 0..4000 {
         let blocks = tidy(dice.blocks(2));
         if beyond_words(&blocks) {
@@ -495,25 +827,165 @@ fn any_tidy_tree_is_written_as_it_is_read() {
                 assert_eq!(read(&text), bare(&blocks), "round {round}:\n{text}");
                 written += 1;
             }
-            // Three stretches of different emphasis that touch: the runs
-            // of asterisks between them pair by the rule of three.
-            Err(refused) if refused.reason.starts_with("emphasis is nested") => {}
+            // Stretches of different emphasis that touch each other and a
+            // word: asterisks pair in another way, and underscores open
+            // and close nothing beside a word.
+            Err(refused) if refused.reason.starts_with("emphasis is nested") => nested += 1,
+            // Emphasis that starts or ends with punctuation and touches a
+            // word there. The made-up text is mostly punctuation, so this
+            // is far more common here than in a document.
+            Err(refused) if refused.reason.starts_with("emphasis starts or ends") => beside += 1,
             Err(refused) => panic!("round {round}: {}\n{blocks:#?}", refused.reason),
         }
     }
-    assert!(written > 3500, "{written}");
+    assert!(
+        written > 3300,
+        "{written} written, {nested} nested, {beside} beside a word"
+    );
+    assert!(
+        nested < 10 && beside < 700,
+        "{nested} nested, {beside} beside a word"
+    );
+}
+
+#[test]
+fn a_title_is_written_between_double_quotes_on_one_line() {
+    let link = |target: &str, title: &str| Inline::Link {
+        target: target.to_string(),
+        title: title.to_string(),
+        content: vec![text("a")],
+    };
+    let titled = |target: &str, title: &str| written(vec![link(target, title)]);
+    assert_eq!(titled("x:b", "c d"), r#"[a](x:b "c d")"#);
+    assert_eq!(titled("x:b", "(c) 'd'"), r#"[a](x:b "(c) 'd'")"#);
+    assert_eq!(
+        titled("x:b", r#"c "d" \ `e` &amp; &"#),
+        r#"[a](x:b "c \"d\" \\ \`e\` \&amp; &")"#
+    );
+    assert_eq!(titled("x:b", "c\n# d"), r#"[a](x:b "c&#10;# d")"#);
+    assert_eq!(titled("x:b c", "d"), r#"[a](<x:b c> "d")"#);
+    // An empty target before a title, or the title would be read as it.
+    assert_eq!(titled("", "c"), r#"[a](<> "c")"#);
+    let image = Inline::Image {
+        target: "asset:p".to_string(),
+        title: "c".to_string(),
+        alt: "a".to_string(),
+    };
+    assert_eq!(written(vec![image]), r#"![a](asset:p "c")"#);
+    // In a cell, a pipe of the title would end the cell.
+    let cell = |content: Vec<Inline>| Cell {
+        content,
+        plain: false,
+        join: None,
+    };
+    let row = TableRow {
+        line: 0,
+        attrs: Attrs::default(),
+        written: None,
+        cells: vec![cell(vec![link("x:b", r"c | d \| e")])],
+    };
+    let table = BlockKind::Table {
+        align: vec![Align::None],
+        head: vec![row],
+        rows: Vec::new(),
+    };
+    assert_eq!(
+        body(&[block(table)]).unwrap(),
+        "| [a](x:b \"c \\| d \\\\\\| e\") |\n|---|"
+    );
+}
+
+#[test]
+fn a_target_is_written_so_that_it_is_read_whole() {
+    let to = |target: &str| {
+        written(vec![Inline::Link {
+            target: target.to_string(),
+            title: String::new(),
+            content: vec![text("a")],
+        }])
+    };
+    assert_eq!(to("x:b(c)"), r"[a](x:b\(c\))");
+    assert_eq!(to("x:b?c&amp;d&e"), r"[a](x:b?c\&amp;d&e)");
+    assert_eq!(to("<x:b>"), r"[a](\<x:b>)");
+    // With a space in it, it is between angle brackets.
+    assert_eq!(to("x:b c"), "[a](<x:b c>)");
+    assert_eq!(to("x:(b <c>\\"), r"[a](<x:(b \<c\>\\>)");
+    assert_eq!(to(""), "[a]()");
+}
+
+#[test]
+fn emphasis_with_punctuation_at_its_end_is_written_unless_a_word_touches_it() {
+    let quoted = || Inline::Emph(vec![text("\"a\"")]);
+    assert_eq!(
+        written(vec![text("b "), quoted(), text(" c")]),
+        "b *\"a\"* c"
+    );
+    assert_eq!(written(vec![text("("), quoted(), text(")")]), "(*\"a\"*)");
+    let cause = |content: Vec<Inline>| body(&[paragraph(content)]).unwrap_err().reason;
+    let stuck = "emphasis starts or ends with punctuation and touches a word there";
+    assert!(cause(vec![text("b"), quoted()]).starts_with(stuck));
+    assert!(cause(vec![quoted(), text("c")]).starts_with(stuck));
+    // A code span starts and ends with a backtick.
+    let code = Inline::Emph(vec![Inline::Code("a".to_string())]);
+    assert!(cause(vec![text("b"), code]).starts_with(stuck));
+    // The stretch that ends with punctuation is inside another.
+    let inner = Inline::Strong(vec![text("a"), Inline::Emph(vec![text("b.")])]);
+    assert!(cause(vec![inner, text("c")]).starts_with(stuck));
+}
+
+#[test]
+fn emphasis_that_asterisks_cannot_say_is_written_with_underscores_too() {
+    let emph = |content: Vec<Inline>| Inline::Emph(content);
+    let strong = |content: Vec<Inline>| Inline::Strong(content);
+    // Emphasis in emphasis of its own kind.
+    assert_eq!(written(vec![emph(vec![emph(vec![text("a")])])]), "*_a_*");
+    assert_eq!(
+        written(vec![strong(vec![strong(vec![text("a")])])]),
+        "****a****"
+    );
+    // Strong text at both ends of emphasis: with asterisks, the second pair
+    // would close the emphasis.
+    let both = emph(vec![
+        strong(vec![text("a")]),
+        text("b"),
+        strong(vec![text("c")]),
+    ]);
+    assert_eq!(written(vec![both]), "_**a**b**c**_");
+    // Three stretches that touch: each has the mark that the one before
+    // it does not have, and so has emphasis inside emphasis.
+    let three = vec![
+        emph(vec![text("a")]),
+        emph(vec![strong(vec![text("b")])]),
+        strong(vec![text("c")]),
+    ];
+    assert_eq!(written(three), "*a*_**b**_**c**");
+    // Asterisks where they do: nothing changes for what they can say.
+    let plain = vec![
+        emph(vec![text("a "), strong(vec![text("b")]), text(" c")]),
+        text(" "),
+        emph(vec![strong(vec![text("d")])]),
+    ];
+    assert_eq!(written(plain), "*a **b** c* ***d***");
+    // Three asterisks are strong text in emphasis. The other way round has
+    // a mark of each kind.
+    let around = strong(vec![emph(vec![text("d")])]);
+    assert_eq!(written(vec![around]), "**_d_**");
 }
 
 #[test]
 fn what_the_text_cannot_say_is_refused_with_its_cause() {
     let strong = |word: &str| Inline::Strong(vec![text(word)]);
-    // The second pair of asterisks would close the emphasis, not open more.
-    let nested = paragraph(vec![Inline::Emph(vec![
-        strong("a"),
-        text("b"),
+    // Emphasis that ends with strong text, then strong text, between two
+    // words: asterisks pair in another way, and an underscore opens and
+    // closes nothing beside a word.
+    let nested = paragraph(vec![
+        text("x"),
+        Inline::Emph(vec![text("a"), strong("b")]),
         strong("c"),
-    ])]);
-    assert!(body(&[nested]).unwrap_err().reason.contains("emphasis"));
+        text("y"),
+    ]);
+    let cause = body(&[nested]).unwrap_err().reason;
+    assert!(cause.starts_with("emphasis is nested"), "{cause}");
     // With a space before it, it can only open.
     let spaced = paragraph(vec![Inline::Emph(vec![
         strong("a"),
@@ -531,6 +1003,7 @@ fn what_the_text_cannot_say_is_refused_with_its_cause() {
         let row = TableRow {
             line: 7,
             attrs: Attrs::default(),
+            written: None,
             cells: vec![cell(vec![Inline::Code(code.to_string())])],
         };
         Block {
